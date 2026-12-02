@@ -14,6 +14,7 @@ from functools import lru_cache
 
 from vkit.core.outcome import Blocked, BlockedReason
 from vkit.runtime.nowindow import hidden_window
+from ._common import contradiction as _find_contradiction, refuse as _refuse
 from .obligation import CaseObligation, case_results, scenario_results
 from .spec import NodeTestCheck
 
@@ -86,9 +87,10 @@ export default class VkitNodeReporter extends Transform {
       cases.push({
         name: data.name,
         location: relative(data.file),
-        skip: data.skip == null ? null : String(data.skip),
+        skip: data.skip == null || data.skip === false ? null : String(data.skip),
+        todo: data.todo == null || data.todo === false ? null : String(data.todo),
         code: failureCode(error),
-        message: error ? String(error.message || error) : null,
+        message: error ? String(error.message || error).slice(0, 4096) : null,
         duration: typeof details.duration_ms === "number" ? details.duration_ms : 0,
       });
     }
@@ -99,6 +101,7 @@ export default class VkitNodeReporter extends Transform {
       const verdict = failed ? "not ok" : "ok";
       out += verdict + " " + (index + 1) + " - " + entry.name;
       if (entry.skip !== null) out += " # SKIP " + entry.skip;
+      else if (entry.todo !== null) out += " # TODO " + entry.todo;
       out += "\\n  ---\\n";
       out += "  duration_ms: " + entry.duration + "\\n";
       out += "  type: 'test'\\n";
@@ -185,7 +188,7 @@ def argv_selectors(required: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
     """The files to run and the `--test-name-pattern` selecting the required names, or `((),
     refusal text)` for a malformed id.
 
-    The pattern is an exact alternation, so a required name is never discharged by a longer one.
+    The pattern is an anchored alternation, so a required name is never discharged by a longer one.
     """
     files: list[str] = []
     names: list[str] = []
@@ -198,7 +201,9 @@ def argv_selectors(required: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
             files.append(file)
         if name not in names:
             names.append(name)
-    return tuple(files), "|".join(re.escape(name) for name in names)
+    if not names:
+        return tuple(files), ""
+    return tuple(files), f"^(?:{'|'.join(re.escape(name) for name in names)})$"
 
 
 @dataclass(frozen=True)
@@ -243,11 +248,6 @@ class AdapterResult:
     def obligation_results(self) -> tuple[list[dict], list[dict]]:
         """Satisfied cases and counterexamples as run-record dicts."""
         return case_results(self.observations, self.counterexamples)
-
-
-def _refuse(token: str, reason: BlockedReason, detail: str) -> Blocked:
-    """A BLOCKED whose detail leads with a stable token that callers and tests match on."""
-    return Blocked(reason, f"{token}: {detail}")
 
 
 _ENTRY = re.compile(
@@ -309,7 +309,7 @@ def _read(raw: bytes) -> RunnerReport | Blocked:
             "the runner collected no test cases, which is not evidence about anything",
         )
 
-    contradiction = _contradiction(tests)
+    contradiction = _find_contradiction(tests, lambda t: t.identity, lambda t: t.outcome)
     if contradiction is not None:
         return _refuse(
             "report_contradiction", BlockedReason.ARTIFACT_MALFORMED,
@@ -419,17 +419,6 @@ def _duration(block: str) -> float:
 def _message(block: str) -> str:
     message = _field(block, "message")
     return message[:MESSAGE_LIMIT] if message else ""
-
-
-def _contradiction(tests: list[CaseOutcome]) -> tuple[str, str, str] | None:
-    """One case reported twice with different outcomes, or None. Identical repeats are one result.
-    """
-    seen: dict[str, str] = {}
-    for test in tests:
-        first = seen.setdefault(test.identity, test.outcome)
-        if first != test.outcome:
-            return (test.identity, first, test.outcome)
-    return None
 
 
 def interpret(raw: bytes, check: NodeTestCheck) -> AdapterResult | Blocked:

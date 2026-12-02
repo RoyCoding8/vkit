@@ -135,7 +135,12 @@ def _producer_modules() -> dict[str, Path]:
                     target = f"{base}.{node.module}" if node.module else base
                 else:
                     target = node.module or ""
-                pending.append((target, target))
+                if target:
+                    pending.append((target, target))
+                    for alias in node.names:
+                        if alias.name != "*":
+                            sub = f"{target}.{alias.name}"
+                            pending.append((sub, sub))
     return found
 
 
@@ -611,24 +616,33 @@ def export(
     store, run_id: str, destination: Path, *, include_assets: bool = False
 ) -> dict[str, Any]:
     record = store.record(run_id)
+    run_dir = store.run_dir(run_id)
     if (
         record is None
         or record["state"] != "done"
-        or not validate_record(record, store.run_dir(run_id))
+        or not validate_record(record, run_dir)
     ):
         raise ValueError("run has no complete, intact evidence bundle")
+    root_resolved = run_dir.resolve()
+    excluded = {"lock", "cancel", "worker.log", "worker.json"}
+
+    def _ignore_root(directory: str, names: list[str]) -> set[str]:
+        if Path(directory).resolve() == root_resolved:
+            return excluded & set(names)
+        return set()
+
     shutil.copytree(
-        store.run_dir(run_id),
+        run_dir,
         destination,
         symlinks=True,
-        ignore=shutil.ignore_patterns("lock", "cancel", "worker.log", "worker.json"),
+        ignore=_ignore_root,
     )
     portable_assets = None
     if include_assets:
         from vkit.core.replay_assets import capture
 
         try:
-            portable_assets = capture(record, store.run_dir(run_id), destination)
+            portable_assets = capture(record, run_dir, destination)
         except BaseException:
             shutil.rmtree(destination, ignore_errors=True)
             raise

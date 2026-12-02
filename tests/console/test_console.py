@@ -591,3 +591,41 @@ def test_launcher_settings_save_does_not_require_a_selected_workspace(make_proje
                      "Transfer-Encoding": "chunked"},
         )
         assert status == 400
+
+
+def test_console_serves_es_modules_folder_icon_lazy_doctor_and_sse_events(make_project):
+    project = make_project({"ok.py": PASSES}, [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"])])
+    with _serve(project) as port:
+        for asset_path in (
+            "/js/api.js",
+            "/js/ui.js",
+            "/js/views/overview.js",
+            "/js/views/execution.js",
+            "/js/views/settings.js",
+        ):
+            status, body = _get(port, asset_path)
+            assert status == 200 and body, asset_path
+        status, icons = _get(port, "/assets/icons.svg")
+        assert status == 200 and b'id="folder"' in icons
+
+        status, raw = _get(port, "/api/config?include_doctor=0")
+        light_config = json.loads(raw)
+        assert status == 200 and "doctor" not in light_config and "state_root" in light_config
+
+        status, raw = _get(port, "/api/doctor")
+        doctor = json.loads(raw)
+        assert status == 200 and doctor["project"] == str(project)
+
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            connection.request("GET", "/api/events", headers={"Host": f"127.0.0.1:{port}"})
+            response = connection.getresponse()
+            assert response.status == 200
+            assert "text/event-stream" in response.getheader("Content-Type", "")
+            first_line = response.readline().decode("utf-8")
+            second_line = response.readline().decode("utf-8")
+            assert first_line.strip() == "event: state"
+            assert second_line.startswith("data: ")
+            assert "token" in json.loads(second_line[len("data: "):])
+        finally:
+            connection.close()

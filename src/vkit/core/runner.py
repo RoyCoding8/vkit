@@ -292,13 +292,19 @@ def prepare(
                 or source_record["receipt"]["sha256"] != replay_receipt
             ):
                 raise ValueError("source receipt changed before replay capture")
+            replay_root = replay_source.resolve()
+            excluded = {"lock", "cancel", "worker.log", "worker.json", "replay"}
+
+            def _ignore_root(directory: str, names: list[str]) -> set[str]:
+                if Path(directory).resolve() == replay_root:
+                    return excluded & set(names)
+                return set()
+
             shutil.copytree(
                 replay_source,
                 retained,
                 symlinks=True,
-                ignore=shutil.ignore_patterns(
-                    "lock", "cancel", "worker.log", "worker.json", "replay"
-                ),
+                ignore=_ignore_root,
             )
             if not validate_record(source_record, retained):
                 raise ValueError("evidence changed while capturing replay bundle")
@@ -818,9 +824,10 @@ def _execute(
             )
             log = _read_deps_log(log_path)
         opened = {entry["p"] for entry in log or () if entry["e"] in ("read", "enumerate")}
+        snapshot_root = run_dir / "snapshot"
         unused = tuple(
             item["path"] for item in record["inputs"]["files"]
-            if str((check.cwd / item["path"]).resolve()).replace(os.sep, "/") not in opened
+            if str((snapshot_root / item["path"]).resolve()).replace(os.sep, "/") not in opened
         )
         drift = [name for name, pin in pinned.items() if not _pinned_intact(pin)]
         write_json(

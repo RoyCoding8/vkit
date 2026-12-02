@@ -1,42 +1,98 @@
 """The local web console for remembered repository workspaces."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import secrets
 import sqlite3
 import sys
 import threading
+import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
+from pathlib import Path
 from socketserver import TCPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from vkit import __version__
+from vkit.console.settings import (
+    DEFAULT_SETTINGS,
+    SETTINGS_SCHEMA,
+    SettingsFileError,
+    launcher_settings_path,
+    load_launcher_settings,
+    load_settings,
+    parse_launcher_settings,
+    parse_settings,
+    save_launcher_settings,
+    save_settings,
+    settings_path,
+)
+from vkit.console.workspaces import known_workspaces, registry_path, remember, resolve_workspace
 from vkit.core import query
-from vkit.console.settings import (DEFAULT_SETTINGS, SETTINGS_SCHEMA, SettingsFileError, load_settings,
-                       parse_settings, save_settings, settings_path, launcher_settings_path,
-                       load_launcher_settings, parse_launcher_settings, save_launcher_settings)
 from vkit.core.categories import CATEGORIES
 from vkit.runtime.paths import Project, ProjectError, open_project
-from vkit.console.workspaces import known_workspaces, remember, registry_path, resolve_workspace
 
 _MAX_BODY_BYTES = 1_048_576
 _INVALID_BODY = object()
+_SSE_POLL_SECONDS = 0.5
+_SSE_KEEPALIVE_SECONDS = 15.0
 
 
 _ASSETS = {
     "/": ("static/console.html", "text/html; charset=utf-8"),
     "/console.css": ("static/console.css", "text/css; charset=utf-8"),
     "/console.js": ("static/console.js", "text/javascript; charset=utf-8"),
+    "/js/api.js": ("static/js/api.js", "text/javascript; charset=utf-8"),
+    "/js/ui.js": ("static/js/ui.js", "text/javascript; charset=utf-8"),
+    "/js/views/overview.js": ("static/js/views/overview.js", "text/javascript; charset=utf-8"),
+    "/js/views/execution.js": ("static/js/views/execution.js", "text/javascript; charset=utf-8"),
+    "/js/views/settings.js": ("static/js/views/settings.js", "text/javascript; charset=utf-8"),
     "/assets/material.js": ("static/assets/material.js", "text/javascript; charset=utf-8"),
     "/assets/theme.css": ("static/assets/theme.css", "text/css; charset=utf-8"),
     "/assets/icons.svg": ("static/assets/icons.svg", "image/svg+xml"),
     "/assets/logo.svg": ("static/assets/logo.svg", "image/svg+xml"),
     "/assets/roboto.woff2": ("static/assets/roboto.woff2", "font/woff2"),
 }
+
+
+def _store_token(project: Project) -> str:
+    root = project.git_common_dir / "vkit"
+    candidates = (
+        root,
+        root / "approved.json",
+        root / "config.json",
+        root / "runs",
+        root / "latest",
+        root / "proposals",
+        project.manifest_path,
+        project.root / "verification" / "features.json",
+        launcher_settings_path(),
+    )
+    parts: list[str] = []
+    for path in candidates:
+        try:
+            st = path.stat()
+            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append("0:0")
+    runs_dir = root / "runs"
+    if runs_dir.is_dir():
+        try:
+            entries = sorted(os.scandir(runs_dir), key=lambda entry: entry.name)[-5:]
+            for entry in entries:
+                try:
+                    st = (Path(entry.path) / "record.json").stat()
+                    parts.append(f"{entry.name}:{st.st_mtime_ns}:{st.st_size}")
+                except OSError:
+                    parts.append(f"{entry.name}:0:0")
+        except OSError:
+            pass
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
 def _catalog() -> dict[str, Any]:
@@ -165,7 +221,16 @@ def _handler(default_workspace: str, allowed_hosts: set[str]) -> type[BaseHTTPRe
             if size == 0:
                 self._reject_post("request body is required", HTTPStatus.BAD_REQUEST)
                 return _INVALID_BODY
-            raw = self.rfile.read(size)
+            timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(5.0)
+                raw = self.rfile.read(size)
+            except (TimeoutError, OSError):
+                self.close_connection = True
+                self._json({"error": "request body read timed out"}, HTTPStatus.REQUEST_TIMEOUT)
+                return _INVALID_BODY
+            finally:
+                self.connection.settimeout(timeout)
             if len(raw) != size:
                 self._json({"error": "incomplete request body"}, HTTPStatus.BAD_REQUEST)
                 return _INVALID_BODY
@@ -174,6 +239,40 @@ def _handler(default_workspace: str, allowed_hosts: set[str]) -> type[BaseHTTPRe
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self._json({"error": f"invalid JSON body: {exc}"}, HTTPStatus.BAD_REQUEST)
                 return _INVALID_BODY
+
+        def _stream_events(self, target: Project) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.close_connection = True
+            shutdown_event = getattr(self.server, "_shutdown_event", None)
+            last_token = _store_token(target)
+            last_write = time.monotonic()
+            try:
+                self.wfile.write(f"event: state\ndata: {json.dumps({'token': last_token})}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                while not (shutdown_event and shutdown_event.is_set()):
+                    if shutdown_event:
+                        if shutdown_event.wait(_SSE_POLL_SECONDS):
+                            break
+                    else:
+                        time.sleep(_SSE_POLL_SECONDS)
+                    token = _store_token(target)
+                    now_ts = time.monotonic()
+                    if token != last_token:
+                        last_token = token
+                        last_write = now_ts
+                        self.wfile.write(f"event: state\ndata: {json.dumps({'token': token})}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    elif now_ts - last_write >= _SSE_KEEPALIVE_SECONDS:
+                        last_write = now_ts
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
 
         def do_GET(self) -> None:
             if not self._host_allowed():
@@ -202,23 +301,35 @@ def _handler(default_workspace: str, allowed_hosts: set[str]) -> type[BaseHTTPRe
                                                log=params.get("log", "stdout"), offset=int(params.get("offset", 0)))
                     self._json(view if view is not None else {"error": "no such run"},
                                HTTPStatus.OK if view is not None else HTTPStatus.NOT_FOUND)
+                elif url.path == "/api/doctor":
+                    target = self._project(selections)
+                    self._json(query.doctor(query.open_context(target.root)))
+                elif url.path == "/api/events":
+                    target = self._project(selections)
+                    self._stream_events(target)
                 elif url.path == "/api/config":
                     target = self._project(selections)
                     ctx = query.open_context(target.root)
                     settings = load_settings(target)
-                    self._json({**_catalog(), "doctor": query.doctor(ctx),
-                                "description": ctx.manifest.description if ctx.manifest else "",
-                                "definitions": ctx.manifest.entries if ctx.manifest else {},
-                                "settings": settings.as_json(), "settings_path": str(settings_path(target)),
-                                "settings_schema": SETTINGS_SCHEMA, "csrf_token": csrf_token,
-                                "launcher_settings": load_launcher_settings().as_json(),
-                                "launcher_settings_path": str(launcher_settings_path()),
-                                "mcp_config": {"mcpServers": {"vkit": {
-                                    "command": sys.executable,
-                                    "args": ["-m", "vkit.cli", "mcp", "serve", "--project", str(target.root),
-                                             "--exposure", settings.mcp_exposure, "--categories",
-                                             *(["all"] if settings.mcp_categories is None else settings.mcp_categories)],
-                                }}}})
+                    payload: dict[str, Any] = {
+                        **_catalog(),
+                        "state_root": str(ctx.store.root),
+                        "description": ctx.manifest.description if ctx.manifest else "",
+                        "definitions": ctx.manifest.entries if ctx.manifest else {},
+                        "settings": settings.as_json(), "settings_path": str(settings_path(target)),
+                        "settings_schema": SETTINGS_SCHEMA, "csrf_token": csrf_token,
+                        "launcher_settings": load_launcher_settings().as_json(),
+                        "launcher_settings_path": str(launcher_settings_path()),
+                        "mcp_config": {"mcpServers": {"vkit": {
+                            "command": sys.executable,
+                            "args": ["-m", "vkit.cli", "mcp", "serve", "--project", str(target.root),
+                                     "--exposure", settings.mcp_exposure, "--categories",
+                                     *(["all"] if settings.mcp_categories is None else settings.mcp_categories)],
+                        }}},
+                    }
+                    if params.get("include_doctor") != "0":
+                        payload["doctor"] = query.doctor(ctx)
+                    self._json(payload)
                 else:
                     self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             except SettingsFileError as exc:
@@ -272,35 +383,40 @@ def _handler(default_workspace: str, allowed_hosts: set[str]) -> type[BaseHTTPRe
                     self._json({"settings": settings.as_json(),
                                 "settings_path": str(settings_path(target))})
                     return
+                if not isinstance(payload, dict) or set(payload) != {"name", "arguments"}:
+                    self._json({"error": "request must contain exactly name and arguments"}, HTTPStatus.BAD_REQUEST)
+                    return
+                from vkit.mcp import BY_NAME, Server
+
+                name, arguments = payload["name"], payload["arguments"]
+                if not isinstance(name, str) or name not in BY_NAME:
+                    self._json({"error": "unknown console tool"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if not isinstance(arguments, dict):
+                    self._json({"error": "arguments must be an object"}, HTTPStatus.BAD_REQUEST)
+                    return
+                result, is_error = Server(target.root).call(name, arguments)
+                self._json({"result": result, "is_error": is_error})
             except (ValueError, ProjectError) as exc:
                 self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
             except (OSError, sqlite3.Error) as exc:
                 self._json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
-                return
-
-            if not isinstance(payload, dict) or set(payload) != {"name", "arguments"}:
-                self._json({"error": "request must contain exactly name and arguments"}, HTTPStatus.BAD_REQUEST)
-                return
-            from vkit.mcp import BY_NAME, Server
-
-            name, arguments = payload["name"], payload["arguments"]
-            if not isinstance(name, str) or name not in BY_NAME:
-                self._json({"error": "unknown console tool"}, HTTPStatus.BAD_REQUEST)
-                return
-            if not isinstance(arguments, dict):
-                self._json({"error": "arguments must be an object"}, HTTPStatus.BAD_REQUEST)
-                return
-            result, is_error = Server(target.root).call(name, arguments)
-            self._json({"result": result, "is_error": is_error})
 
     return Handler
 
 
 class _LoopbackServer(ThreadingHTTPServer):
+    def __init__(self, server_address: tuple[str, int], RequestHandlerClass: type[BaseHTTPRequestHandler]) -> None:
+        self._shutdown_event = threading.Event()
+        super().__init__(server_address, RequestHandlerClass)
+
     def server_bind(self) -> None:
         TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
+
+    def shutdown(self) -> None:
+        self._shutdown_event.set()
+        super().shutdown()
 
 
 def bind(project: Project, port: int) -> ThreadingHTTPServer:

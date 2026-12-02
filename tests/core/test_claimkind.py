@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from helpers import vkit
+from vkit.core import query
 
 
 @pytest.mark.parametrize("kind,fields,category,establishes,limits", [
@@ -41,9 +41,8 @@ def test_status_carries_the_registered_checks_category_and_limits(
     project = make_project({"README.md": "category scope\n", "Challenge.lean": "", "Model.tla": "",
                             "Model.cfg": ""}, [check], accept=False)
 
-    code, body = vkit(project, "status")
+    body = query.status(query.open_context(project))
 
-    assert code == 0, body
     assert body["manifest_error"] is None, body
     assert len(body["checks"]) == 1
     reported = body["checks"][0]

@@ -6,10 +6,12 @@ import subprocess
 from typing import Any
 
 from vkit.core import jobs
+from vkit.core.inputs import canonical_digest
 from vkit.runtime.nowindow import hidden_window
 from vkit.runtime.paths import Project
 from vkit.core.query import Context
 from vkit.change.requests import PackageVerificationRequest
+from . import verus
 
 
 def resolve_commit(project: Project, revision: str) -> str:
@@ -31,14 +33,13 @@ def verify(ctx: Context, raw: Any) -> dict[str, Any]:
     approval = ctx.store.approved().get(component.digest, {})
     if approval.get("kind") != "formal_policy":
         raise ValueError("formal policy is not accepted; run `vkit accept --component " + component.id + "`")
-    if request.reuse:
-        from vkit.core.inputs import canonical_digest
-        from .verus import resolve_execution
-
-        current = resolve_execution(component)
-        if not component.is_accepted(approval, canonical_digest(current["semantic"])):
+    current = verus.resolve_execution(component)
+    checker_sha256 = canonical_digest(current["semantic"])
+    if not component.is_accepted(approval, checker_sha256):
+        if request.reuse:
             raise ValueError("formal policy, package or checker changed; accept them before reuse")
-    record = jobs.submit_formal(ctx.project, request, component, approval["checker_sha256"], store=ctx.store)
+        raise ValueError("formal policy, package or checker changed; run `vkit accept --component " + component.id + "`")
+    record = jobs.submit_formal(ctx.project, request, component, checker_sha256, store=ctx.store)
     if request.wait_seconds:
         record = jobs.wait(ctx.store, record["run_id"], request.wait_seconds)
     return record

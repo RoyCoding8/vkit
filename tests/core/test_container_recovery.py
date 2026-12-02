@@ -8,21 +8,28 @@ from vkit.runtime import container
 from vkit.core.store import Store, write_json
 
 
-@pytest.mark.parametrize("case,expected,deleted", [
-    ("owned", "removed", ["a" * 64]), ("absent", "removed", []),
-    ("foreign", "blocked", []), ("engine_error", "blocked", []),
+@pytest.mark.parametrize("case,expected,deleted,expected_cid", [
+    ("owned", "removed", ["a" * 64], "a" * 64),
+    ("absent", "removed", [], "a" * 64),
+    ("foreign", "blocked", [], "a" * 64),
+    ("engine_error", "blocked", [], "a" * 64),
+    ("empty_cid_labeled", "removed", ["a" * 64], "a" * 64),
+    ("empty_cid_absent", "absent", [], None),
 ])
-def test_orphan_recovery_is_exact_and_idempotent(tmp_path, monkeypatch, case, expected, deleted):
+def test_orphan_recovery_is_exact_and_idempotent(tmp_path, monkeypatch, case, expected, deleted, expected_cid):
     store = Store(tmp_path / "state")
     run_id, cid = "attempt-123", "a" * 64
     label = run_id + "-nonce"
     run_dir = store.run_dir(run_id)
     store.save({"run_id": run_id, "state": "running"})
+    empty_cid = case.startswith("empty_cid_")
     write_json(container.control_path(run_dir), {
         "schema_version": 1, "run_id": label, "cid_file": "container.cid",
-        "container_id": cid, "status": "created"})
-    (container.control_path(run_dir).parent / "container.cid").write_text(cid, encoding="ascii")
-    actual = {} if case == "absent" else {cid: "somebody-else" if case == "foreign" else label}
+        "container_id": None if empty_cid else cid,
+        "status": "creating" if empty_cid else "created",
+    })
+    (container.control_path(run_dir).parent / "container.cid").write_text("" if empty_cid else cid, encoding="ascii")
+    actual = {} if case in {"absent", "empty_cid_absent"} else {cid: "somebody-else" if case == "foreign" else label}
     removed, commands = [], []
 
     def docker(argv, timeout=15):
@@ -44,8 +51,13 @@ def test_orphan_recovery_is_exact_and_idempotent(tmp_path, monkeypatch, case, ex
     record = store.record(run_id)
     assert record["state"] == "interrupted"
     assert record["container_cleanup"]["status"] == expected
+    assert record["container_cleanup"]["container_id"] == expected_cid
+    if empty_cid:
+        assert record["container_cleanup"]["detail"] is None
     assert removed == deleted
-    assert store.record(run_id)["container_cleanup"]["status"] == expected
+    second = store.record(run_id)
+    assert second["container_cleanup"]["status"] == expected
+    assert second["container_cleanup"]["container_id"] == expected_cid
     assert removed == deleted
     assert record.get("outcome") is None
 
@@ -60,55 +72,3 @@ def test_recovery_rejects_a_descriptor_for_another_attempt(tmp_path, monkeypatch
     result = container.recover_attempt(run)
     assert result["status"] == "blocked"
     assert "does not belong" in result["detail"]
-
-
-def test_recovery_handles_empty_cid_file_and_persists_label_discovered_container(tmp_path, monkeypatch):
-    run = tmp_path / "attempt-456"
-    label = "attempt-456-nonce"
-    cid = "b" * 64
-    path = container.control_path(run)
-    write_json(path, {
-        "schema_version": 1, "run_id": label, "cid_file": "container.cid",
-        "container_id": None, "status": "creating",
-    })
-    (path.parent / "container.cid").write_text("", encoding="ascii")
-    actual = {cid: label}
-    removed = []
-
-    def docker(argv, timeout=15):
-        if argv[0] == "ps":
-            return subprocess.CompletedProcess(
-                argv, 0, "\n".join(key for key, value in actual.items() if value == label), "",
-            )
-        if argv[0] == "inspect":
-            return (subprocess.CompletedProcess(argv, 0, actual[cid], "") if cid in actual else
-                    subprocess.CompletedProcess(argv, 1, "", "No such object"))
-        assert argv == ["rm", "--force", cid]
-        removed.append(cid)
-        actual.pop(cid)
-        return subprocess.CompletedProcess(argv, 0, cid, "")
-
-    monkeypatch.setattr(container, "_docker", docker)
-    first = container.recover_attempt(run)
-    assert first == {"status": "removed", "container_id": cid, "detail": None}
-    assert removed == [cid]
-    second = container.recover_attempt(run)
-    assert second == {"status": "removed", "container_id": cid, "detail": None}
-    assert removed == [cid]
-
-
-def test_recovery_reports_absent_when_empty_cid_file_and_no_labeled_container(tmp_path, monkeypatch):
-    run = tmp_path / "attempt-789"
-    path = container.control_path(run)
-    write_json(path, {
-        "schema_version": 1, "run_id": "attempt-789-nonce", "cid_file": "container.cid",
-        "container_id": None, "status": "creating",
-    })
-    (path.parent / "container.cid").write_text("", encoding="ascii")
-    monkeypatch.setattr(
-        container, "_docker",
-        lambda argv, timeout=15: subprocess.CompletedProcess(argv, 0, "", ""),
-    )
-
-    result = container.recover_attempt(run)
-    assert result == {"status": "absent", "container_id": None, "detail": None}

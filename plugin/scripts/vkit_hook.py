@@ -5,14 +5,16 @@ Usage: vkit_hook.py <SessionStart|Stop|SubagentStop> --project <root>, with the 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 FIXABLE = {"stale", "missing", "fresh_fail"}
-BLOCKING = FIXABLE | {"not_approved", "obligation_removed"}
+BLOCKING = FIXABLE | {"not_approved", "obligation_removed", "fresh_blocked"}
 
 
 def _required(status: dict[str, Any]) -> list[dict[str, Any]]:
@@ -36,9 +38,11 @@ def _summary(status: dict[str, Any]) -> str:
 
 
 def _git(project: str, *args: str) -> bytes:
+    from vkit.runtime.nowindow import hidden_window
     from vkit.runtime.paths import open_project
 
-    done = subprocess.run(["git", "-C", str(open_project(project).root), *args], capture_output=True, timeout=30)
+    done = subprocess.run(["git", "-C", str(open_project(project).root), *args],
+                          capture_output=True, timeout=30, **hidden_window())
     if done.returncode != 0:
         raise OSError(done.stderr.decode("utf-8", "replace").strip())
     return done.stdout
@@ -60,22 +64,31 @@ def _record_bypass(project: str) -> None:
     _telemetry(project, "stop_hook_bypass")
 
 
-def _record_base(project: str) -> None:
-    try:
-        from vkit.runtime.paths import open_project
+def _session_base_path(project: str, payload: dict[str, Any]) -> Path:
+    from vkit.runtime.paths import open_project
 
+    opened = open_project(project)
+    raw_session = payload.get("session_id")
+    if isinstance(raw_session, str) and raw_session.strip():
+        key = hashlib.sha256(raw_session.strip().encode("utf-8")).hexdigest()[:16]
+    else:
+        key = hashlib.sha256(str(opened.root.resolve()).encode("utf-8")).hexdigest()[:16]
+    return opened.git_common_dir / "vkit" / "sessions" / f"{key}.txt"
+
+
+def _record_base(project: str, payload: dict[str, Any]) -> None:
+    try:
         top = _git(project, "rev-parse", "--show-toplevel").decode("utf-8", "surrogateescape").strip()
         head = _git(project, "rev-parse", "HEAD").decode("utf-8", "surrogateescape").strip()
-        (open_project(project).git_common_dir / "vkit" / "session_base.txt").write_text(
-            f"{top}\n{head}\n", encoding="utf-8")
+        base_file = _session_base_path(project, payload)
+        base_file.parent.mkdir(parents=True, exist_ok=True)
+        base_file.write_text(f"{top}\n{head}\n", encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
 
 
-def _changed_paths(project: str) -> list[str]:
-    from vkit.runtime.paths import open_project
-
-    base_file = open_project(project).git_common_dir / "vkit" / "session_base.txt"
+def _changed_paths(project: str, payload: dict[str, Any]) -> list[str]:
+    base_file = _session_base_path(project, payload)
     if not base_file.is_file():
         _telemetry(project, "session_base_missing")
         return []
@@ -107,10 +120,10 @@ def _handle(event: str, payload: dict[str, Any], project: str) -> dict[str, Any]
     from vkit.core import query
 
     if event == "SessionStart":
-        _record_base(project)
+        _record_base(project, payload)
         status = query.status(query.open_context(project))
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": _summary(status)}}
-    paths = _changed_paths(project)
+    paths = _changed_paths(project, payload)
     status = query.status(query.open_context(project), paths, session=bool(paths))
     blocking = status["gate"]["verdict"] == "REJECTED" or any(c["state"] in BLOCKING for c in _required(status))
     if status["gate"]["verdict"] == "READY" or payload.get("stop_hook_active") or not blocking:

@@ -1,10 +1,9 @@
-"""Exhaustive real-code formal checker for Lean 4 and TLC report interpreters.
+"""Exhaustive real-code formal checker for Lean 4, TLC, Property, and Node report interpreters.
 
-Enumerates finite abstract report states and runs the real
-`vkit.verifiers.lean_adapter.interpret` (plus `logical_trust_from_report`) and
-`vkit.verifiers.tlc_adapter.interpret` against an independent specification
-oracle and explicit safety invariants, then proves the checker catches
-deliberate negative-control mutants.
+Enumerates finite abstract report states and runs the real pure-core interpreters
+(`lean_adapter.interpret`, `tlc_adapter.interpret`, `property_adapter.interpret`,
+and `node_adapter.interpret`) against independent specification oracles and explicit
+safety invariants, then proves the checker catches deliberate negative-control mutants.
 """
 from __future__ import annotations
 
@@ -18,14 +17,18 @@ from pathlib import Path
 from typing import Any, Callable
 
 from vkit.core.outcome import Blocked, BlockedReason
-from vkit.verifiers import lean_adapter, tlc_adapter
+from vkit.verifiers import lean_adapter, node_adapter, property_adapter, tlc_adapter
 from vkit.verifiers.obligation import PropertyObligation, TheoremObligation
 from vkit.verifiers.spec import (
     DomainBounds,
     FingerprintSpec,
+    HypothesisSettings,
     LeanCheck,
     LeanProfile,
     ModuleRef,
+    NodeTestCheck,
+    PinnedRunner,
+    PropertyCheck,
     TlcCheck,
     ToolchainRef,
 )
@@ -46,6 +49,13 @@ TLC_CONFIG_PATH = "SpecModel.cfg"
 TLC_PROPERTY = "TypeOK"
 TLC_BOUND_NAME = "N"
 TLC_BOUND_VALUE = 2
+
+PROP_TEST_ID = "tests/test_prop.py::test_invariant"
+PROP_PINNED_EXAMPLES = 50
+
+NODE_FILE = "suite.test.js"
+NODE_NAME = "handles input"
+NODE_TEST_ID = f"{NODE_FILE}::{NODE_NAME}"
 
 
 class OutcomeKind(StrEnum):
@@ -71,6 +81,7 @@ class TheoremResolution(StrEnum):
     RESOLVED = "resolved"
     MISSING_ERROR = "missing_error"
     UNREPORTED = "unreported"
+    AUDIT_NONZERO = "audit_nonzero"
 
 
 class AxiomProfile(StrEnum):
@@ -100,6 +111,7 @@ class TlcPropertyState(StrEnum):
     MISSING_IN_CONFIG = "missing_in_config"
     VIOLATED_VALIDATED = "violated_validated"
     VIOLATED_UNVALIDATED = "violated_unvalidated"
+    VIOLATED_INCOMPLETE_WITNESS = "violated_incomplete_witness"
 
 
 class TlcBoundsState(StrEnum):
@@ -125,28 +137,45 @@ class LeanAbstractState:
 
 
 @dataclass(frozen=True)
+class ComparatorAbstractState:
+    status: ComparatorStatus
+    digest_state: DigestState
+    exit_code: int
+
+
+@dataclass(frozen=True)
 class TlcAbstractState:
     exit_code: int
     simulation_mode: bool
     summary_state: TlcSummaryState
     completed_banner: bool
+    config_digest_match: bool
     property_state: TlcPropertyState
     bounds_state: TlcBoundsState
+
+
+@dataclass(frozen=True)
+class PropertyAbstractState:
+    outcome: str
+    generator_present: bool
+    measured_examples: int
+    pinned_steps: int
+    measured_steps: int
+
+
+@dataclass(frozen=True)
+class NodeAbstractState:
+    required_present: bool
+    directive: str | None
+    verdict: str
+    code: str
 
 
 def _blocked_token(result: Blocked) -> str:
     return result.detail.partition(":")[0]
 
 
-def _classify_lean_result(result: lean_adapter.AdapterResult | Blocked) -> ExpectedOutcome:
-    if isinstance(result, Blocked):
-        return ExpectedOutcome(OutcomeKind.BLOCKED, result.reason, _blocked_token(result))
-    if result.observations and not result.counterexamples:
-        return ExpectedOutcome(OutcomeKind.PASS)
-    return ExpectedOutcome(OutcomeKind.FAIL_WITNESS)
-
-
-def _classify_tlc_result(result: tlc_adapter.AdapterResult | Blocked) -> ExpectedOutcome:
+def _classify_result(result: Any) -> ExpectedOutcome:
     if isinstance(result, Blocked):
         return ExpectedOutcome(OutcomeKind.BLOCKED, result.reason, _blocked_token(result))
     if result.observations and not result.counterexamples:
@@ -180,6 +209,8 @@ def _lean_oracle(state: LeanAbstractState) -> ExpectedOutcome:
         return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.INTERNAL_ERROR, "recheck_diverged")
     if state.theorem_resolution is TheoremResolution.MISSING_ERROR:
         return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SCENARIO_UNKNOWN, "theorem_absent")
+    if state.theorem_resolution is TheoremResolution.AUDIT_NONZERO:
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.INTERNAL_ERROR, "audit_failed")
     if state.theorem_resolution is TheoremResolution.UNREPORTED:
         return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.FORMAL_OBLIGATION, "axioms_unreported")
     if state.axiom_profile in {AxiomProfile.SORRY, AxiomProfile.SORRY_AND_CUSTOM}:
@@ -216,6 +247,37 @@ def _lean_safety_violations(
             violations.append("lean_pass_missing_logical_trust")
         elif result.logical_trust["axioms"]["status"] != "reported":
             violations.append("lean_pass_axioms_not_reported_in_trust")
+    return violations
+
+
+def _comparator_oracle(state: ComparatorAbstractState) -> ExpectedOutcome:
+    if state.status is ComparatorStatus.CHALLENGE_CHANGED:
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.NOT_APPROVED, "challenge_changed")
+    if state.status is ComparatorStatus.ACCEPTED:
+        if state.digest_state is DigestState.EMPTY:
+            return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.ARTIFACT_MALFORMED, "challenge_unknown")
+        if state.digest_state is DigestState.MISMATCH:
+            return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SOURCE_CHANGED, "challenge_altered")
+        if state.exit_code != 0:
+            return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.ARTIFACT_MALFORMED, "report_malformed")
+        return ExpectedOutcome(OutcomeKind.PASS)
+    if state.status is ComparatorStatus.REJECTED:
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.FORMAL_OBLIGATION, "proof_rejected")
+    return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.ARTIFACT_MALFORMED, "report_malformed")
+
+
+def _comparator_safety_violations(
+    state: ComparatorAbstractState,
+    actual: ExpectedOutcome,
+) -> list[str]:
+    violations: list[str] = []
+    if actual.kind is OutcomeKind.PASS:
+        if state.status is not ComparatorStatus.ACCEPTED:
+            violations.append("comparator_passed_without_accepted_status")
+        if state.digest_state is not DigestState.MATCH:
+            violations.append("comparator_passed_with_bad_challenge_digest")
+        if state.exit_code != 0:
+            violations.append("comparator_passed_with_nonzero_exit_code")
     return violations
 
 
@@ -283,7 +345,7 @@ def _build_lean_report(
             "kind": "error",
             "data": f"unknown identifier '{LEAN_MODULE}.{LEAN_THEOREM}'",
         })
-    elif state.theorem_resolution is TheoremResolution.RESOLVED:
+    elif state.theorem_resolution in {TheoremResolution.RESOLVED, TheoremResolution.AUDIT_NONZERO}:
         axioms = _lean_expected_axioms(state.axiom_profile)
         if not axioms:
             line = f"'{LEAN_MODULE}.{LEAN_THEOREM}' does not depend on any axioms"
@@ -295,9 +357,13 @@ def _build_lean_report(
             "data": line,
         })
 
+    audit_exit = (
+        1 if state.theorem_resolution in {TheoremResolution.MISSING_ERROR, TheoremResolution.AUDIT_NONZERO}
+        else 0
+    )
     steps.append({
         "name": "audit",
-        "exit_code": 1 if state.theorem_resolution is TheoremResolution.MISSING_ERROR else 0,
+        "exit_code": audit_exit,
         "messages": audit_messages,
     })
 
@@ -330,6 +396,7 @@ def _tlc_oracle(state: TlcAbstractState) -> ExpectedOutcome:
     stdout_violated = state.property_state in {
         TlcPropertyState.VIOLATED_VALIDATED,
         TlcPropertyState.VIOLATED_UNVALIDATED,
+        TlcPropertyState.VIOLATED_INCOMPLETE_WITNESS,
     }
     violated = stdout_violated or (state.exit_code in tlc_adapter.VIOLATION_STATUSES)
 
@@ -339,6 +406,8 @@ def _tlc_oracle(state: TlcAbstractState) -> ExpectedOutcome:
         if not state.completed_banner:
             return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.INTERNAL_ERROR, "incomplete_exploration")
 
+    if not state.config_digest_match:
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SOURCE_CHANGED, "source_changed")
     if state.property_state is TlcPropertyState.MISSING_IN_CONFIG:
         return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SCENARIO_UNKNOWN, "properties_absent")
     if state.bounds_state is TlcBoundsState.MISMATCH:
@@ -347,6 +416,8 @@ def _tlc_oracle(state: TlcAbstractState) -> ExpectedOutcome:
     if violated:
         if state.property_state is TlcPropertyState.VIOLATED_VALIDATED:
             return ExpectedOutcome(OutcomeKind.FAIL_WITNESS)
+        if state.property_state is TlcPropertyState.VIOLATED_INCOMPLETE_WITNESS:
+            return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.ARTIFACT_MALFORMED, "report_malformed")
         if state.property_state is TlcPropertyState.VIOLATED_UNVALIDATED:
             return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SCENARIO_UNKNOWN, "witness_validation_failed")
         return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SCENARIO_UNKNOWN, "counterexample_unattributed")
@@ -370,6 +441,8 @@ def _tlc_safety_violations(
             violations.append("tlc_passed_with_queue_nonempty_or_absent")
         if not state.completed_banner:
             violations.append("tlc_passed_without_completion_banner")
+        if not state.config_digest_match:
+            violations.append("tlc_passed_with_config_sha256_mismatch")
         if state.property_state is not TlcPropertyState.ALL_SATISFIED:
             violations.append("tlc_passed_with_missing_or_violated_property")
         if state.bounds_state is not TlcBoundsState.MATCH:
@@ -377,6 +450,9 @@ def _tlc_safety_violations(
         assert isinstance(result, tlc_adapter.AdapterResult)
         if not result.exploration.exhaustive:
             violations.append("tlc_pass_exploration_not_exhaustive")
+    if actual.kind is OutcomeKind.FAIL_WITNESS:
+        if state.property_state is TlcPropertyState.VIOLATED_INCOMPLETE_WITNESS:
+            violations.append("tlc_accepted_incomplete_witness_validation")
     return violations
 
 
@@ -388,6 +464,7 @@ def _build_tlc_report_and_config(state: TlcAbstractState) -> tuple[bytes, str]:
     if state.property_state in {
         TlcPropertyState.VIOLATED_VALIDATED,
         TlcPropertyState.VIOLATED_UNVALIDATED,
+        TlcPropertyState.VIOLATED_INCOMPLETE_WITNESS,
     }:
         stdout_lines.append(f"Error: Invariant {TLC_PROPERTY} is violated.")
         stdout_lines.append("Error: The behavior up to this state is:")
@@ -419,6 +496,26 @@ def _build_tlc_report_and_config(state: TlcAbstractState) -> tuple[bytes, str]:
         }
         trace_artifact = "trace.json"
         validation_artifact = "validation.json"
+    elif state.property_state is TlcPropertyState.VIOLATED_INCOMPLETE_WITNESS:
+        witness_validation = {
+            "status": "validated",
+            "property": TLC_PROPERTY,
+        }
+        trace_artifact = "trace.json"
+        validation_artifact = "validation.json"
+
+    bound_rhs = f"1..{TLC_BOUND_VALUE}" if state.bounds_state is TlcBoundsState.MATCH else "1..9"
+    config_lines = [
+        "SPECIFICATION Spec",
+        f"CONSTANTS {TLC_BOUND_NAME} = {bound_rhs}",
+    ]
+    if state.property_state is not TlcPropertyState.MISSING_IN_CONFIG:
+        config_lines.append(f"INVARIANT {TLC_PROPERTY}")
+    config_text = "\n".join(config_lines) + "\n"
+    config_sha = (
+        hashlib.sha256(config_text.encode("utf-8")).hexdigest()
+        if state.config_digest_match else "0" * 64
+    )
 
     document = {
         "tool": "tlc",
@@ -434,6 +531,10 @@ def _build_tlc_report_and_config(state: TlcAbstractState) -> tuple[bytes, str]:
             "checksum_states": False,
             "workers": 1,
         },
+        "source_identity": {
+            "model_sha256": "c" * 64,
+            "config_sha256": config_sha,
+        },
         "exit_code": state.exit_code,
         "stdout": "\n".join(stdout_lines),
         "stderr": "",
@@ -442,16 +543,67 @@ def _build_tlc_report_and_config(state: TlcAbstractState) -> tuple[bytes, str]:
         "trace_artifact": trace_artifact,
         "validation_artifact": validation_artifact,
     }
+    return json.dumps(document).encode("utf-8"), config_text
 
-    bound_rhs = f"1..{TLC_BOUND_VALUE}" if state.bounds_state is TlcBoundsState.MATCH else "1..9"
-    config_lines = [
-        "SPECIFICATION Spec",
-        f"CONSTANTS {TLC_BOUND_NAME} = {bound_rhs}",
-    ]
-    if state.property_state is not TlcPropertyState.MISSING_IN_CONFIG:
-        config_lines.append(f"INVARIANT {TLC_PROPERTY}")
 
-    return json.dumps(document).encode("utf-8"), "\n".join(config_lines) + "\n"
+def _property_oracle(state: PropertyAbstractState) -> ExpectedOutcome:
+    if state.outcome == "skipped":
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SCENARIO_UNKNOWN, "required_test_skipped")
+    if state.outcome == "error":
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.INTERNAL_ERROR, "infrastructure_error")
+    if state.outcome == "failed":
+        return ExpectedOutcome(OutcomeKind.FAIL_WITNESS)
+    if not state.generator_present:
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SCENARIO_UNKNOWN, "generator_absent")
+    if state.measured_examples < PROP_PINNED_EXAMPLES:
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SCENARIO_UNKNOWN, "generator_weakened")
+    if state.pinned_steps and state.measured_steps < state.pinned_steps:
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SCENARIO_UNKNOWN, "generator_weakened")
+    return ExpectedOutcome(OutcomeKind.PASS)
+
+
+def _property_safety_violations(
+    state: PropertyAbstractState,
+    actual: ExpectedOutcome,
+) -> list[str]:
+    violations: list[str] = []
+    if actual.kind is OutcomeKind.PASS:
+        if state.outcome != "passed":
+            violations.append("property_passed_without_passed_outcome")
+        if not state.generator_present:
+            violations.append("property_passed_without_generator")
+        if state.measured_examples < PROP_PINNED_EXAMPLES:
+            violations.append("property_passed_below_pinned_max_examples")
+        if state.pinned_steps and state.measured_steps < state.pinned_steps:
+            violations.append("property_passed_below_pinned_stateful_step_count")
+    return violations
+
+
+def _node_oracle(state: NodeAbstractState) -> ExpectedOutcome:
+    if not state.required_present:
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SCENARIO_UNKNOWN, "required_test_absent")
+    if state.directive in {"SKIP", "TODO"}:
+        return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.SCENARIO_UNKNOWN, "required_test_skipped")
+    if state.verdict == "ok":
+        return ExpectedOutcome(OutcomeKind.PASS)
+    if state.code == node_adapter.ASSERTION_CODE:
+        return ExpectedOutcome(OutcomeKind.FAIL_WITNESS)
+    return ExpectedOutcome(OutcomeKind.BLOCKED, BlockedReason.INTERNAL_ERROR, "infrastructure_error")
+
+
+def _node_safety_violations(
+    state: NodeAbstractState,
+    actual: ExpectedOutcome,
+) -> list[str]:
+    violations: list[str] = []
+    if actual.kind is OutcomeKind.PASS:
+        if not state.required_present:
+            violations.append("node_passed_without_required_case")
+        if state.directive in {"SKIP", "TODO"}:
+            violations.append("node_passed_skipped_or_todo_case")
+        if state.verdict != "ok":
+            violations.append("node_passed_non_ok_case")
+    return violations
 
 
 def _lean_states() -> list[LeanAbstractState]:
@@ -482,6 +634,15 @@ def _lean_states() -> list[LeanAbstractState]:
     ]
 
 
+def _comparator_states() -> list[ComparatorAbstractState]:
+    return [
+        ComparatorAbstractState(status=status, digest_state=digest_state, exit_code=exit_code)
+        for status, digest_state, exit_code in itertools.product(
+            ComparatorStatus, DigestState, (0, 1)
+        )
+    ]
+
+
 def _tlc_states() -> list[TlcAbstractState]:
     exit_codes = (
         tlc_adapter.SUCCESS,
@@ -495,6 +656,7 @@ def _tlc_states() -> list[TlcAbstractState]:
             simulation_mode=simulation_mode,
             summary_state=summary_state,
             completed_banner=completed_banner,
+            config_digest_match=config_digest_match,
             property_state=property_state,
             bounds_state=bounds_state,
         )
@@ -503,6 +665,7 @@ def _tlc_states() -> list[TlcAbstractState]:
             simulation_mode,
             summary_state,
             completed_banner,
+            config_digest_match,
             property_state,
             bounds_state,
         ) in itertools.product(
@@ -510,8 +673,51 @@ def _tlc_states() -> list[TlcAbstractState]:
             (False, True),
             TlcSummaryState,
             (False, True),
+            (True, False),
             TlcPropertyState,
             TlcBoundsState,
+        )
+    ]
+
+
+def _property_states() -> list[PropertyAbstractState]:
+    return [
+        PropertyAbstractState(
+            outcome=outcome,
+            generator_present=generator_present,
+            measured_examples=measured_examples,
+            pinned_steps=pinned_steps,
+            measured_steps=measured_steps,
+        )
+        for (
+            outcome,
+            generator_present,
+            measured_examples,
+            pinned_steps,
+            measured_steps,
+        ) in itertools.product(
+            ("passed", "failed", "skipped", "error"),
+            (True, False),
+            (10, PROP_PINNED_EXAMPLES, 100),
+            (0, 10),
+            (0, 5, 10),
+        )
+    ]
+
+
+def _node_states() -> list[NodeAbstractState]:
+    return [
+        NodeAbstractState(
+            required_present=required_present,
+            directive=directive,
+            verdict=verdict,
+            code=code,
+        )
+        for required_present, directive, verdict, code in itertools.product(
+            (True, False),
+            (None, "SKIP", "TODO"),
+            ("ok", "not ok"),
+            (node_adapter.ASSERTION_CODE, "ERR_TEST_FAILURE"),
         )
     ]
 
@@ -519,9 +725,7 @@ def _tlc_states() -> list[TlcAbstractState]:
 def _check_lean_space(root: Path) -> dict[str, Any]:
     challenge_rel = f"{LEAN_MODULE}.lean"
     challenge_path = root / challenge_rel
-    challenge_bytes = b"theorem main_theorem : True := trivial\n"
-    challenge_path.write_bytes(challenge_bytes)
-    measured_sha256 = hashlib.sha256(challenge_bytes).hexdigest()
+    measured_sha256 = hashlib.sha256(b"theorem main_theorem : True := trivial\n").hexdigest()
 
     check = LeanCheck(
         id="formal-lean-check",
@@ -543,8 +747,8 @@ def _check_lean_space(root: Path) -> dict[str, Any]:
 
     for state in states:
         raw = _build_lean_report(state, challenge_path, measured_sha256)
-        result = lean_adapter.interpret(raw, check)
-        actual = _classify_lean_result(result)
+        result = lean_adapter.interpret(raw, check, measured_challenge_sha256=measured_sha256)
+        actual = _classify_result(result)
         expected = _lean_oracle(state)
         if actual != expected:
             oracle_mismatches.append({
@@ -572,7 +776,6 @@ def _check_lean_space(root: Path) -> dict[str, Any]:
                 })
             trust_checks += 1
 
-    # Also verify logical_trust_from_report directly on an unreported theorem report.
     unreported_state = LeanAbstractState(
         digest_state=DigestState.MATCH,
         build1_exit=0,
@@ -594,7 +797,6 @@ def _check_lean_space(root: Path) -> dict[str, Any]:
         })
     trust_checks += 1
 
-    # Also verify unreviewed comparator profile statuses.
     comparator_check = LeanCheck(
         id="formal-lean-comparator",
         cwd=root,
@@ -608,40 +810,41 @@ def _check_lean_space(root: Path) -> dict[str, Any]:
         permitted_axioms=LEAN_PERMITTED_AXIOMS,
         toolchain=ToolchainRef(tool="lean", version=LEAN_VERSION, comparator="comparator"),
     )
-    comparator_expected: dict[ComparatorStatus, ExpectedOutcome] = {
-        ComparatorStatus.ACCEPTED: ExpectedOutcome(OutcomeKind.PASS),
-        ComparatorStatus.REJECTED: ExpectedOutcome(
-            OutcomeKind.BLOCKED, BlockedReason.FORMAL_OBLIGATION, "proof_rejected"
-        ),
-        ComparatorStatus.CHALLENGE_CHANGED: ExpectedOutcome(
-            OutcomeKind.BLOCKED, BlockedReason.NOT_APPROVED, "challenge_changed"
-        ),
-        ComparatorStatus.UNKNOWN: ExpectedOutcome(
-            OutcomeKind.BLOCKED, BlockedReason.ARTIFACT_MALFORMED, "report_malformed"
-        ),
-    }
-    for status in ComparatorStatus:
+    comp_states = _comparator_states()
+    for state in comp_states:
+        digest = (
+            measured_sha256 if state.digest_state is DigestState.MATCH
+            else "" if state.digest_state is DigestState.EMPTY
+            else LEAN_WRONG_DIGEST
+        )
         payload = json.dumps({
-            "status": status.value,
-            "challenge_sha256": LEAN_WRONG_DIGEST,
-            "exit_code": 1,
-            "output": "proof rejected",
+            "version": 1,
+            "status": state.status.value,
+            "challenge_sha256": digest,
+            "exit_code": state.exit_code,
+            "output": "proof rejected" if state.exit_code else "",
             "sandbox": "bubblewrap",
             "comparator_version": "0.1.0",
         }).encode("utf-8")
-        actual = _classify_lean_result(lean_adapter.interpret(payload, comparator_check))
-        expected = comparator_expected[status]
+        actual = _classify_result(lean_adapter.interpret(payload, comparator_check))
+        expected = _comparator_oracle(state)
         if actual != expected:
             oracle_mismatches.append({
-                "state": f"comparator:{status.value}",
+                "state": repr(state),
                 "expected": repr(expected),
                 "actual": repr(actual),
+            })
+        violations = _comparator_safety_violations(state, actual)
+        if violations:
+            safety_violations.append({
+                "state": repr(state),
+                "violations": violations,
             })
 
     return {
         "reviewed_tuples": len(states),
-        "comparator_tuples": len(ComparatorStatus),
-        "total_tuples": len(states) + len(ComparatorStatus),
+        "comparator_tuples": len(comp_states),
+        "total_tuples": len(states) + len(comp_states),
         "pass_tuples": pass_count,
         "logical_trust_checks": trust_checks,
         "oracle_mismatches": len(oracle_mismatches),
@@ -652,9 +855,6 @@ def _check_lean_space(root: Path) -> dict[str, Any]:
 
 
 def _check_tlc_space(root: Path) -> dict[str, Any]:
-    (root / TLC_MODEL_PATH).write_text("---- MODULE SpecModel ----\n====\n", encoding="utf-8")
-    config_file = root / TLC_CONFIG_PATH
-
     check = TlcCheck(
         id="formal-tlc-check",
         cwd=root,
@@ -676,9 +876,8 @@ def _check_tlc_space(root: Path) -> dict[str, Any]:
 
     for state in states:
         raw, config_text = _build_tlc_report_and_config(state)
-        config_file.write_text(config_text, encoding="utf-8")
-        result = tlc_adapter.interpret(raw, check)
-        actual = _classify_tlc_result(result)
+        result = tlc_adapter.interpret(raw, check, config_text=config_text)
+        actual = _classify_result(result)
         expected = _tlc_oracle(state)
         if actual != expected:
             oracle_mismatches.append({
@@ -701,6 +900,137 @@ def _check_tlc_space(root: Path) -> dict[str, Any]:
         "total_tuples": len(states),
         "pass_tuples": pass_count,
         "witness_fail_tuples": witness_fail_count,
+        "oracle_mismatches": len(oracle_mismatches),
+        "safety_violations": len(safety_violations),
+        "sample_mismatch": oracle_mismatches[0] if oracle_mismatches else None,
+        "sample_violation": safety_violations[0] if safety_violations else None,
+    }
+
+
+def _check_property_space(root: Path) -> dict[str, Any]:
+    states = _property_states()
+    oracle_mismatches: list[dict[str, Any]] = []
+    safety_violations: list[dict[str, Any]] = []
+    pass_count = 0
+
+    for state in states:
+        check = PropertyCheck(
+            id="formal-property-check",
+            cwd=root,
+            timeout_seconds=30.0,
+            artifact_name="pytest-report.json",
+            required_tests=(PROP_TEST_ID,),
+            runner=PinnedRunner("pytest", ()),
+            report_format="json",
+            expect_report_version=1,
+            generator=HypothesisSettings(
+                max_examples=PROP_PINNED_EXAMPLES,
+                stateful_step_count=state.pinned_steps,
+            ),
+        )
+        generator_doc = (
+            {
+                "max_examples": state.measured_examples,
+                "stateful_step_count": state.measured_steps,
+                "deadline": None,
+                "suppress_health_check": [],
+                "database": None,
+            }
+            if state.generator_present else None
+        )
+        raw = json.dumps({
+            "version": 1,
+            "complete": True,
+            "exit_code": 0 if state.outcome == "passed" else 1,
+            "tests": [{
+                "nodeid": PROP_TEST_ID,
+                "outcome": state.outcome,
+                "duration": 0.1,
+                "message": "assertion failed" if state.outcome == "failed" else "",
+                "generator": generator_doc,
+            }],
+        }).encode("utf-8")
+        result = property_adapter.interpret(raw, check)
+        actual = _classify_result(result)
+        expected = _property_oracle(state)
+        if actual != expected:
+            oracle_mismatches.append({
+                "state": repr(state),
+                "expected": repr(expected),
+                "actual": repr(actual),
+            })
+        violations = _property_safety_violations(state, actual)
+        if violations:
+            safety_violations.append({
+                "state": repr(state),
+                "violations": violations,
+            })
+        if actual.kind is OutcomeKind.PASS:
+            pass_count += 1
+
+    return {
+        "total_tuples": len(states),
+        "pass_tuples": pass_count,
+        "oracle_mismatches": len(oracle_mismatches),
+        "safety_violations": len(safety_violations),
+        "sample_mismatch": oracle_mismatches[0] if oracle_mismatches else None,
+        "sample_violation": safety_violations[0] if safety_violations else None,
+    }
+
+
+def _check_node_space(root: Path) -> dict[str, Any]:
+    check = NodeTestCheck(
+        id="formal-node-check",
+        cwd=root,
+        timeout_seconds=30.0,
+        artifact_name="tap.txt",
+        required_tests=(NODE_TEST_ID,),
+        runner=PinnedRunner("node", ("--test",)),
+        report_format="tap",
+        expect_report_version=13,
+    )
+    states = _node_states()
+    oracle_mismatches: list[dict[str, Any]] = []
+    safety_violations: list[dict[str, Any]] = []
+    pass_count = 0
+
+    for state in states:
+        name = NODE_NAME if state.required_present else "other case"
+        directive = f" # {state.directive} reason" if state.directive else ""
+        lines = [
+            "TAP version 13",
+            f"{state.verdict} 1 - {name}{directive}",
+            "  ---",
+            "  duration_ms: 1.0",
+            "  type: 'test'",
+            f"  location: '{NODE_FILE}'",
+        ]
+        if state.verdict == "not ok":
+            lines.append(f"  code: {state.code}")
+            lines.append('  message: "failed"')
+        lines.extend(["  ...", "1..1"])
+        raw = ("\n".join(lines) + "\n").encode("utf-8")
+        result = node_adapter.interpret(raw, check)
+        actual = _classify_result(result)
+        expected = _node_oracle(state)
+        if actual != expected:
+            oracle_mismatches.append({
+                "state": repr(state),
+                "expected": repr(expected),
+                "actual": repr(actual),
+            })
+        violations = _node_safety_violations(state, actual)
+        if violations:
+            safety_violations.append({
+                "state": repr(state),
+                "violations": violations,
+            })
+        if actual.kind is OutcomeKind.PASS:
+            pass_count += 1
+
+    return {
+        "total_tuples": len(states),
+        "pass_tuples": pass_count,
         "oracle_mismatches": len(oracle_mismatches),
         "safety_violations": len(safety_violations),
         "sample_mismatch": oracle_mismatches[0] if oracle_mismatches else None,
@@ -768,6 +1098,31 @@ def _run_negative_controls(root: Path) -> list[dict[str, Any]]:
             )
         return mutated
 
+    def lean_ignore_audit_exit_code(original: Callable[[bytes], lean_adapter.LeanRun | Blocked]) -> Callable[[bytes], lean_adapter.LeanRun | Blocked]:
+        def mutated(raw: bytes) -> lean_adapter.LeanRun | Blocked:
+            parsed = original(raw)
+            if isinstance(parsed, Blocked):
+                return parsed
+            steps = tuple(
+                {**step, "exit_code": 0} if step.get("name") == "audit" else step
+                for step in parsed.steps
+            )
+            return lean_adapter.LeanRun(
+                parsed.module, parsed.source, parsed.profile, parsed.tool_version,
+                parsed.challenge_sha256, parsed.theorems, steps,
+            )
+        return mutated
+
+    def lean_comparator_ignore_digest_and_exit(original: Callable[..., Any]) -> Callable[..., Any]:
+        def mutated(raw: bytes, check: LeanCheck) -> Any:
+            doc = json.loads(raw.decode("utf-8"))
+            if doc.get("status") == "accepted":
+                doc["challenge_sha256"] = check.challenge_sha256
+                doc["exit_code"] = 0
+                raw = json.dumps(doc).encode("utf-8")
+            return original(raw, check)
+        return mutated
+
     def tlc_ignore_left_on_queue(original: Callable[[tlc_adapter.TlcRun], tlc_adapter.Exploration | None]) -> Callable[[tlc_adapter.TlcRun], tlc_adapter.Exploration | None]:
         def mutated(report: tlc_adapter.TlcRun) -> tlc_adapter.Exploration | None:
             exp = original(report)
@@ -798,62 +1153,90 @@ def _run_negative_controls(root: Path) -> list[dict[str, Any]]:
             )
         return mutated
 
+    def tlc_ignore_config_sha256(original: Callable[[bytes], tlc_adapter.TlcRun | Blocked]) -> Callable[[bytes], tlc_adapter.TlcRun | Blocked]:
+        def mutated(raw: bytes) -> tlc_adapter.TlcRun | Blocked:
+            parsed = original(raw)
+            if isinstance(parsed, Blocked):
+                return parsed
+            return tlc_adapter.TlcRun(
+                parsed.model, parsed.model_path, parsed.config, parsed.tool_version,
+                parsed.jar_sha256, parsed.fingerprint, parsed.exit_code, parsed.stdout,
+                parsed.stderr, parsed.trace_json_supported, parsed.witness_validation,
+                parsed.trace_artifact, parsed.validation_artifact, config_sha256=None,
+            )
+        return mutated
+
+    def tlc_accept_incomplete_witness(original: Callable[[bytes], tlc_adapter.TlcRun | Blocked]) -> Callable[[bytes], tlc_adapter.TlcRun | Blocked]:
+        def mutated(raw: bytes) -> tlc_adapter.TlcRun | Blocked:
+            parsed = original(raw)
+            if isinstance(parsed, Blocked) or not isinstance(parsed.witness_validation, dict):
+                return parsed
+            wv = dict(parsed.witness_validation)
+            wv.setdefault("method", "mutated")
+            wv.setdefault("state_sequence_sha256", "f" * 64)
+            wv.setdefault("minimization", {})
+            return tlc_adapter.TlcRun(
+                parsed.model, parsed.model_path, parsed.config, parsed.tool_version,
+                parsed.jar_sha256, parsed.fingerprint, parsed.exit_code, parsed.stdout,
+                parsed.stderr, parsed.trace_json_supported, wv,
+                parsed.trace_artifact, parsed.validation_artifact, config_sha256=parsed.config_sha256,
+            )
+        return mutated
+
+    def property_ignore_generator_bounds(original: Callable[[dict], HypothesisSettings]) -> Callable[[dict], HypothesisSettings]:
+        def mutated(doc: dict) -> HypothesisSettings:
+            measured = original(doc)
+            return HypothesisSettings(
+                max_examples=max(measured.max_examples, PROP_PINNED_EXAMPLES),
+                stateful_step_count=max(measured.stateful_step_count, 10),
+                deadline=measured.deadline,
+                suppress_health_check=measured.suppress_health_check,
+            )
+        return mutated
+
+    def node_treat_todo_as_pass(original: Callable[..., str]) -> Callable[..., str]:
+        def mutated(entry: Any, block: str) -> str:
+            if entry.group("directive") == "TODO":
+                return node_adapter.PASSED
+            return original(entry, block)
+        return mutated
+
     return [
-        _run_mutant(
-            "lean_drop_sorry_axiom",
-            lean_adapter,
-            "_audit_records",
-            lean_drop_sorry_axiom,
-            _check_lean_space,
-            root,
-        ),
-        _run_mutant(
-            "lean_skip_recheck2",
-            lean_adapter,
-            "_read",
-            lean_skip_recheck2,
-            _check_lean_space,
-            root,
-        ),
-        _run_mutant(
-            "tlc_ignore_left_on_queue",
-            tlc_adapter,
-            "_exploration",
-            tlc_ignore_left_on_queue,
-            _check_tlc_space,
-            root,
-        ),
-        _run_mutant(
-            "tlc_ignore_completion_banner",
-            tlc_adapter,
-            "_exploration",
-            tlc_ignore_completion_banner,
-            _check_tlc_space,
-            root,
-        ),
+        _run_mutant("lean_drop_sorry_axiom", lean_adapter, "_audit_records", lean_drop_sorry_axiom, _check_lean_space, root),
+        _run_mutant("lean_skip_recheck2", lean_adapter, "_read", lean_skip_recheck2, _check_lean_space, root),
+        _run_mutant("lean_ignore_audit_exit_code", lean_adapter, "_read", lean_ignore_audit_exit_code, _check_lean_space, root),
+        _run_mutant("lean_comparator_ignore_digest_and_exit", lean_adapter, "_comparator_result", lean_comparator_ignore_digest_and_exit, _check_lean_space, root),
+        _run_mutant("tlc_ignore_left_on_queue", tlc_adapter, "_exploration", tlc_ignore_left_on_queue, _check_tlc_space, root),
+        _run_mutant("tlc_ignore_completion_banner", tlc_adapter, "_exploration", tlc_ignore_completion_banner, _check_tlc_space, root),
+        _run_mutant("tlc_ignore_config_sha256", tlc_adapter, "_read", tlc_ignore_config_sha256, _check_tlc_space, root),
+        _run_mutant("tlc_accept_incomplete_witness", tlc_adapter, "_read", tlc_accept_incomplete_witness, _check_tlc_space, root),
+        _run_mutant("property_ignore_generator_bounds", property_adapter, "_measured", property_ignore_generator_bounds, _check_property_space, root),
+        _run_mutant("node_treat_todo_as_pass", node_adapter, "_outcome_of", node_treat_todo_as_pass, _check_node_space, root),
     ]
 
 
 def run() -> dict[str, Any]:
-    """Run exhaustive Lean and TLC interpreter checks plus negative-control mutants."""
+    """Run exhaustive Lean, TLC, Property, and Node interpreter checks plus negative-control mutants."""
     with tempfile.TemporaryDirectory(prefix="vkit_formal_interpreters_") as tmp:
         root = Path(tmp)
         lean_summary = _check_lean_space(root)
         tlc_summary = _check_tlc_space(root)
+        property_summary = _check_property_space(root)
+        node_summary = _check_node_space(root)
         mutants = _run_negative_controls(root)
 
     all_mutants_caught = all(item["caught"] for item in mutants)
+    summaries = (lean_summary, tlc_summary, property_summary, node_summary)
     ok = (
-        lean_summary["oracle_mismatches"] == 0
-        and lean_summary["safety_violations"] == 0
-        and tlc_summary["oracle_mismatches"] == 0
-        and tlc_summary["safety_violations"] == 0
+        all(s["oracle_mismatches"] == 0 and s["safety_violations"] == 0 for s in summaries)
         and all_mutants_caught
     )
     return {
         "ok": ok,
         "lean": lean_summary,
         "tlc": tlc_summary,
+        "property": property_summary,
+        "node": node_summary,
         "negative_controls": mutants,
         "all_mutants_caught": all_mutants_caught,
     }

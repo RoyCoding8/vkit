@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,10 +12,28 @@ import sys
 import time
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
+try:
+    from formal.checks._tlc_env import (
+        EXPECTED_JAR_DIGEST,
+        ROOT,
+        hidden_window,
+        resolve_java,
+        resolve_tlc_jar,
+        sha256_file,
+    )
+except ImportError:
+    from _tlc_env import (  # type: ignore[no-redef]
+        EXPECTED_JAR_DIGEST,
+        ROOT,
+        hidden_window,
+        resolve_java,
+        resolve_tlc_jar,
+        sha256_file,
+    )
+
 MODEL = ROOT / "formal" / "models" / "FiniteTransitionComparison.tla"
 CONFIG = ROOT / "formal" / "models" / "finite-transition" / "complete.cfg"
-EXPECTED_JAR = ROOT / "examples" / "formal-ci" / "tla2tools.sha256"
+EXPECTED_JAR = EXPECTED_JAR_DIGEST
 DEFAULT_OUTPUT = ROOT / "tmp" / "transition-comparison"
 MARKER = "VKIT_FINITE_TRANSITION_PAIR_V1"
 DELTA_KINDS = ("initial_states", "reachable_states", "assumptions", "guards",
@@ -25,40 +42,12 @@ MODEL_COUNT = 192
 PAIR_COUNT = MODEL_COUNT * MODEL_COUNT
 TIMEOUT_SECONDS = 900
 
-
-def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+sha256 = sha256_file
+hidden_options = hidden_window
 
 
 def resolve_toolchain(java_arg: Path | None, jar_arg: Path | None) -> tuple[Path, Path]:
-    executable = "java.exe" if os.name == "nt" else "java"
-    if java_arg is not None:
-        configured = str(java_arg.expanduser())
-        located = shutil.which(configured)
-        java = Path(configured).resolve() if Path(configured).is_file() else (
-            Path(located).resolve() if located else None
-        )
-    else:
-        java_home = os.environ.get("JAVA_HOME")
-        home_candidate = Path(java_home) / "bin" / executable if java_home else None
-        located = shutil.which("java")
-        java = home_candidate.resolve() if home_candidate and home_candidate.is_file() else (
-            Path(located).resolve() if located else None
-        )
-    if java is None or not java.is_file():
-        raise RuntimeError("Java is unavailable; set JAVA_HOME or pass --java")
-    configured_jar = jar_arg or (Path(os.environ["VKIT_TLA2TOOLS_JAR"])
-                                 if os.environ.get("VKIT_TLA2TOOLS_JAR") else None)
-    if configured_jar is None:
-        raise RuntimeError("TLC jar is unavailable; set VKIT_TLA2TOOLS_JAR or pass --jar")
-    jar = configured_jar.expanduser().resolve()
-    if not jar.is_file():
-        raise RuntimeError(f"TLC jar does not exist: {jar}")
-    expected = EXPECTED_JAR.read_text(encoding="ascii").strip()
-    observed = sha256(jar)
-    if observed != expected:
-        raise RuntimeError(f"TLC jar SHA-256 mismatch: expected {expected}, observed {observed}")
-    return java, jar
+    return resolve_java(java_arg), resolve_tlc_jar(jar_arg)
 
 
 def resolve_source(source_arg: Path | None) -> Path:
@@ -70,15 +59,6 @@ def resolve_source(source_arg: Path | None) -> Path:
     if not (selected / "vkit" / "formal" / "transitions.py").is_file():
         raise RuntimeError("VKit transition comparator is unavailable; set --vkit-source")
     return selected.resolve()
-
-
-def hidden_options() -> dict[str, Any]:
-    if os.name != "nt":
-        return {}
-    startup = subprocess.STARTUPINFO()
-    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    startup.wShowWindow = subprocess.SW_HIDE
-    return {"startupinfo": startup, "creationflags": subprocess.CREATE_NO_WINDOW}
 
 
 def decode_tla_tuple(raw: str) -> tuple[Any, int]:
@@ -158,7 +138,7 @@ def run_tlc(output: Path, java: Path, jar: Path) -> tuple[list[tuple[Any, ...]],
     started = time.monotonic()
     done = subprocess.run(command, cwd=case, capture_output=True, text=True,
                           timeout=TIMEOUT_SECONDS, check=False,
-                          **hidden_options())
+                          **hidden_window())
     (case / "tlc.stdout.log").write_text(done.stdout, encoding="utf-8")
     (case / "tlc.stderr.log").write_text(done.stderr, encoding="utf-8")
     transcript = "--- stdout ---\n" + done.stdout + "\n--- stderr ---\n" + done.stderr

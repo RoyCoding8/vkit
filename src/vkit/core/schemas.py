@@ -135,9 +135,13 @@ def validate(subject: str, schema_name: str, instance: Any) -> None:
         raise SchemaValidationError(subject, reason)
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def parse_artifact(raw: bytes) -> Any:
     """Decode a check artifact's UTF-8 JSON bytes."""
     try:
-        return json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite)
+    except (UnicodeDecodeError, ValueError) as exc:
         raise SchemaValidationError("check artifact", f"not valid UTF-8 JSON: {exc}") from exc

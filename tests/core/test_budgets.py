@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import math
+
+import pytest
+
 from vkit.core.budgets import Budget, Measurement, evaluate
+from vkit.core.schemas import SchemaValidationError, parse_artifact
 
 
 def rows(results):
@@ -29,3 +34,44 @@ def test_regression_is_judged_against_the_pinned_baseline_only():
 def test_a_budget_on_a_measurement_the_check_did_not_report_fails():
     results, _ = evaluate((Budget("latency", limit=1),), (), None)
     assert rows(results) == [("budget:latency", False, "the check did not report this measurement")]
+
+
+@pytest.mark.parametrize(
+    ("better", "value", "baseline", "expected"),
+    [
+        ("lower", 0.0, 0.0, True),
+        ("lower", 1.0, 0.0, False),
+        ("lower", -1.0, 0.0, True),
+        ("higher", 0.0, 0.0, True),
+        ("higher", -1.0, 0.0, False),
+        ("higher", 1.0, 0.0, True),
+        ("higher", 80.0, 100.0, False),
+        ("higher", 95.0, 100.0, True),
+    ],
+)
+def test_zero_baseline_and_higher_is_better_regressions(better, value, baseline, expected):
+    results, unchecked = evaluate(
+        (Budget("metric", max_regression_pct=10),),
+        (Measurement("metric", value, "u", better),),
+        {"metric": baseline},
+    )
+    assert unchecked == ()
+    assert len(results) == 1 and results[0].passed is expected
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_non_finite_values_and_limits_fail_budgets(bad):
+    limit_res, _ = evaluate((Budget("m", limit=10.0),), (Measurement("m", bad, "ms", "lower"),), None)
+    assert len(limit_res) == 1 and limit_res[0].passed is False
+
+    bad_limit_res, _ = evaluate((Budget("m", limit=bad),), (Measurement("m", 5.0, "ms", "lower"),), None)
+    assert len(bad_limit_res) == 1 and bad_limit_res[0].passed is False
+
+    reg_res, _ = evaluate((Budget("m", max_regression_pct=10.0),), (Measurement("m", bad, "ms", "lower"),), {"m": 5.0})
+    assert len(reg_res) == 1 and reg_res[0].passed is False
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_parse_artifact_rejects_non_finite_json_constants(token):
+    with pytest.raises(SchemaValidationError, match="non-finite"):
+        parse_artifact(f'{{"value": {token}}}'.encode("utf-8"))

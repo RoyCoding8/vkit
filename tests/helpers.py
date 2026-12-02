@@ -18,6 +18,23 @@ def git(cwd: Path, *args: str) -> None:
                    cwd=cwd, check=True, capture_output=True, **NO_WINDOW)
 
 
+def git_head(cwd: Path) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=cwd, check=True, capture_output=True, text=True, **NO_WINDOW,
+    ).stdout.strip()
+
+
+def write_manifest(
+    project: Path, checks: list[dict[str, Any]], *, description: str = "test project", **extra: Any
+) -> Path:
+    path = project / "verification" / "manifest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"schema_version": 3, "description": description, "checks": checks, **extra}
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
 def vkit_argv(project: Path, *args: str) -> list[str]:
     return [sys.executable, "-m", "vkit.cli", *args, "--project", str(project), "--json"]
 
@@ -56,6 +73,7 @@ DRIVER = textwrap.dedent('''
                 {"id": i, "result": "PASS" if ok else "FAIL", "observation": o} for i, ok, o in results]}, handle)
 ''')
 
+PASSES = DRIVER + 'report([("ok", True, "printed ok")])\n'
 
 
 class McpClient:

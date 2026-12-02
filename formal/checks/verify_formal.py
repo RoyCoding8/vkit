@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import ctypes
 from contextlib import nullcontext
-import hashlib
 import json
 import os
 import re
@@ -19,16 +18,31 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "src"))
+try:
+    from formal.checks._tlc_env import (
+        ROOT,
+        expected_tlc_sha256,
+        hidden_window,
+        resolve_java,
+        resolve_tlc_jar,
+        tlc_version,
+    )
+except ImportError:
+    from _tlc_env import (  # type: ignore[no-redef]
+        ROOT,
+        expected_tlc_sha256,
+        hidden_window,
+        resolve_java,
+        resolve_tlc_jar,
+        tlc_version,
+    )
 
-from vkit.core.evidence import validate_record  # noqa: E402
-from vkit.runtime.paths import open_project  # noqa: E402
-from vkit.core.store import Store  # noqa: E402
+from vkit.core.evidence import validate_record
+from vkit.runtime.paths import open_project
+from vkit.core.store import Store
 
 FIXTURES = ROOT / "examples" / "formal-ci"
 LEAN_TOOLCHAIN = ROOT / "examples" / "lean-proof" / "lean-toolchain"
-TLC_VERSION = "2026.11.19.180144"
 RESULT_EXIT = {"PASS": 0, "FAIL": 1, "BLOCKED": 3}
 
 
@@ -50,17 +64,8 @@ def _lean_version() -> str:
 
 
 def _tlc_jar() -> tuple[Path, str]:
-    raw_path = os.environ.get("VKIT_TLA2TOOLS_JAR", "").strip()
-    if not raw_path:
-        raise RuntimeError("VKIT_TLA2TOOLS_JAR must name the pinned tla2tools.jar")
-    jar = Path(raw_path)
-    if not jar.is_file():
-        raise RuntimeError(f"the pinned TLC jar does not exist: {jar}")
-    expected = (FIXTURES / "tla2tools.sha256").read_text(encoding="ascii").strip()
-    observed = hashlib.sha256(jar.read_bytes()).hexdigest()
-    if observed != expected:
-        raise RuntimeError(f"TLC jar digest mismatch: expected {expected}, got {observed}")
-    return jar.resolve(), expected
+    jar = resolve_tlc_jar()
+    return jar, expected_tlc_sha256()
 
 
 def _base_check(check_id: str, input_paths: list[str]) -> dict:
@@ -90,7 +95,7 @@ def _lean_entry(check_id: str, module: str, source: str, theorem: str, version: 
     return entry
 
 
-def _tlc_entry(check_id: str, config: str, property_name: str, jar_sha256: str) -> dict:
+def _tlc_entry(check_id: str, config: str, property_name: str, jar_sha256: str, version: str) -> dict:
     model = "FiniteWorkers.tla"
     entry = _base_check(check_id, [model, config])
     entry.update({
@@ -104,7 +109,7 @@ def _tlc_entry(check_id: str, config: str, property_name: str, jar_sha256: str) 
             "checksum_states": False,
             "workers": 1,
         },
-        "toolchain": {"tool": "tlc", "version": TLC_VERSION, "jar_sha256": jar_sha256},
+        "toolchain": {"tool": "tlc", "version": version, "jar_sha256": jar_sha256},
         "prerequisites": [{"name": "Java", "executable": "java", "args": ["--version"]}],
     })
     return entry
@@ -118,6 +123,7 @@ def _cli(cli: str, project: Path, args: list[str], env: dict[str, str], expected
         capture_output=True,
         text=True,
         check=False,
+        **hidden_window(),
     )
     if completed.returncode != expected_exit:
         raise RuntimeError(
@@ -212,7 +218,12 @@ def _run_case(
         (verification / "manifest.json").write_text(
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
         )
-        subprocess.run(["git", "init", "--quiet", str(project)], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "init", "--quiet", str(project)],
+            check=True,
+            capture_output=True,
+            **hidden_window(),
+        )
         accepted = _cli(cli, project, ["accept", "--yes"], env, 0)
         if accepted.get("accepted") != [check["id"]]:
             raise RuntimeError(f"VKit did not accept the {check['id']} check: {accepted!r}")
@@ -306,7 +317,7 @@ def _lean_cases(cli: str, env: dict[str, str], output: Path | None = None) -> li
     return results
 
 
-def _tlc_cases(cli: str, env: dict[str, str], jar_sha256: str,
+def _tlc_cases(cli: str, env: dict[str, str], jar_sha256: str, version: str,
                output: Path | None = None) -> list[dict]:
     model = "FiniteWorkers.tla"
     cases = (
@@ -315,7 +326,7 @@ def _tlc_cases(cli: str, env: dict[str, str], jar_sha256: str,
     )
     results = []
     for check_id, name, config, property_name, expected in cases:
-        check = _tlc_entry(check_id, config, property_name, jar_sha256)
+        check = _tlc_entry(check_id, config, property_name, jar_sha256, version)
         results.append(_run_case(
             cli, name, [model, config], check, expected, env,
             output_dir=_case_output(output, check_id),
@@ -337,20 +348,22 @@ def main() -> int:
         cli = _required_program("vkit")
         env = dict(os.environ)
         results = []
+        resolved_tlc_version = None
         if args.backend in ("lean", "all"):
             _required_program("lean")
             _lean_version()
             results.extend(_lean_cases(cli, env, args.output))
         if args.backend in ("tlc", "all"):
-            _required_program("java")
+            java = resolve_java(env=env)
             jar, jar_sha256 = _tlc_jar()
+            resolved_tlc_version = tlc_version(java, jar)
             env["VKIT_TLA2TOOLS_JAR"] = str(jar)
-            results.extend(_tlc_cases(cli, env, jar_sha256, args.output))
+            results.extend(_tlc_cases(cli, env, jar_sha256, resolved_tlc_version, args.output))
         if args.output is not None:
             summary = {
                 "schema_version": 1,
                 "backend": args.backend,
-                "tlc_version": TLC_VERSION if args.backend in ("tlc", "all") else None,
+                "tlc_version": resolved_tlc_version,
                 "results": results,
             }
             (args.output / "summary.json").write_text(

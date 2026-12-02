@@ -153,3 +153,20 @@ def test_formal_replay_runs_checker_again_and_rejects_changed_working_tree(forma
     with pytest.raises(ValueError, match="independently captured"):
         jobs.replay(ctx.project, ctx.require_manifest(), bundle, store=ctx.store)
     assert len(calls) == 2
+
+
+def test_formal_verify_rejects_drifted_checker_approval_without_reuse(formal_project, monkeypatch):
+    root, identity, calls = formal_project
+    ctx = query.open_context(root)
+    policy = ctx.require_manifest().require_component("allocation")
+    ctx.store.approve({policy.digest: {"kind": "formal_policy", "policy_sha256": policy.digest,
+                                      "package_sha256": policy.package.sha256,
+                                      "checker_sha256": canonical_digest(identity["semantic"]), "accepted_at": "now"}})
+    drifted = {"semantic": {"profile": "test-checker", "tool_sha256": "c" * 64}, "paths": {}}
+    monkeypatch.setattr(verus, "resolve_execution", lambda _: drifted)
+
+    with pytest.raises(ValueError, match="formal policy, package or checker changed"):
+        service.verify(ctx, {"schema_version": 2, "claim": policy.claim.to_json(),
+                             "candidate": {"kind": "working_tree"}, "reuse": False})
+    assert not ctx.store.runs()
+    assert not calls

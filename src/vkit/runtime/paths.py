@@ -31,6 +31,10 @@ def _git(args: list[str], cwd: Path) -> str:
         raise ProjectError("git is not installed or not on PATH") from exc
     except NotADirectoryError as exc:
         raise ProjectError(f"{cwd} is not a usable working directory: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ProjectError(f"git {' '.join(args)} timed out") from exc
+    except PermissionError as exc:
+        raise ProjectError(f"cannot run git in {cwd}: {exc}") from exc
     if done.returncode != 0:
         detail = done.stderr.strip().splitlines()
         message = detail[-1] if detail else f"git {' '.join(args)} failed"

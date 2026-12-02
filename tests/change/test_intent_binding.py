@@ -1,83 +1,31 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import hashlib
-from pathlib import Path
-import subprocess
 
 import pytest
 
-from helpers import git, NO_WINDOW
+from helpers import git
+from tests.change._helpers import (
+    POLICY_PATH as POLICY,
+    build_intent_repo,
+    git_commit as _commit,
+    git_output as _git_output,
+)
 from vkit.change.certification import IntentRevision
 from vkit.change.intent import preflight_change_request
-from vkit.runtime.paths import open_project, ProjectError
 from vkit.core.store import Store, write_json
-
-
-POLICY = "verification/change-intents/accepted.v1.json"
-
-
-def _git_output(root: Path, *args: str) -> str:
-    return subprocess.check_output(
-        ["git", "-c", "user.email=t@vkit", "-c", "user.name=t", *args],
-        cwd=root, text=True, **NO_WINDOW,
-    ).strip()
-
-
-def _commit(root: Path, message: str) -> str:
-    git(root, "add", ".")
-    git(root, "commit", "-qm", message)
-    return _git_output(root, "rev-parse", "HEAD")
+from vkit.runtime.paths import ProjectError, open_project
 
 
 @pytest.fixture
 def intent_repository(tmp_path):
     def build(*, object_format="sha1", change_revision=None, change_target=None):
-        root = tmp_path / "repo"
-        root.mkdir()
-        git(root, "init", "-q", f"--object-format={object_format}")
-        artifacts = {}
-        for role in ("binding", "codec", "observation", "environment"):
-            content = f'{{"role":"{role}"}}\n'.encode()
-            path = f"verification/semantics/{role}.json"
-            target = root / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
-            artifacts[role] = {"path": path, "sha256": hashlib.sha256(content).hexdigest()}
-        revision_raw = {
-            "schema_version": 1,
-            "requirement": {"source": "requirements.md#choice", "statement": "Either allow or deny is legal."},
-            "contract": {
-                "domain": {
-                    "binding": "example::choose",
-                    "inputs": ["x", "y"],
-                    "observations": ["allow", "deny", "other"],
-                    **{f"{role}_sha256": artifacts[role]["sha256"]
-                       for role in ("codec", "observation", "environment")},
-                },
-                "admissible_inputs": ["x"],
-                "allowed_outputs": [{"input": "x", "outputs": ["allow", "deny"]}],
-            },
-            "artifacts": artifacts,
-        }
-        if change_revision:
-            change_revision(revision_raw)
-        revision = IntentRevision.from_json(revision_raw)
-        revision_path = f"verification/change-intents/{revision.digest}.v1.json"
-        write_json(root / revision_path, revision.to_json())
-        write_json(root / POLICY, {"schema_version": 1, "accepted": [revision.digest]})
-        (root / "candidate.rs").write_text("pub fn choose() -> bool { true }\n")
-        if change_target:
-            change_target(root, revision_path, revision_raw)
-        target_oid = _commit(root, "accept intent in target")
-        (root / "candidate.rs").write_text("pub fn choose() -> bool { false }\n")
-        candidate_oid = _commit(root, "change application source")
-        request = {
-            "schema_version": 1, "base_oid": target_oid, "candidate_oid": candidate_oid,
-            "intent_sha256": revision.digest,
-            "claim": {"kind": "finite_contract", "contract": deepcopy(revision_raw["contract"])},
-        }
-        return root, target_oid, request, revision_raw, revision_path
+        return build_intent_repo(
+            tmp_path,
+            object_format=object_format,
+            change_revision=change_revision,
+            change_target=change_target,
+        )
     return build
 
 

@@ -10,16 +10,17 @@ Identities == {"none", ExpectedJob, ForeignJob}
 Sources == {"none", ExpectedSource, ForeignSource}
 MaxAttempts == 3
 
-VARIABLES state, attempt, cancelRequested, workerAlive, orphaned, outcome,
-          job, source, resultJob, resultSource, published
+VARIABLES state, attempt, cancelRequested, cancelledWhileQueued, workerAlive,
+          orphaned, outcome, job, source, resultJob, resultSource, published
 
-vars == <<state, attempt, cancelRequested, workerAlive, orphaned, outcome,
-         job, source, resultJob, resultSource, published>>
+vars == <<state, attempt, cancelRequested, cancelledWhileQueued, workerAlive,
+          orphaned, outcome, job, source, resultJob, resultSource, published>>
 
 Init ==
     /\ state = [i \in AttemptIds |-> "absent"]
     /\ attempt = [i \in AttemptIds |-> 0]
     /\ cancelRequested = [i \in AttemptIds |-> FALSE]
+    /\ cancelledWhileQueued = [i \in AttemptIds |-> FALSE]
     /\ workerAlive = [i \in AttemptIds |-> FALSE]
     /\ orphaned = [i \in AttemptIds |-> FALSE]
     /\ outcome = [i \in AttemptIds |-> "none"]
@@ -36,22 +37,24 @@ Submit(i) ==
     /\ attempt' = [attempt EXCEPT ![i] = 1]
     /\ job' = [job EXCEPT ![i] = ExpectedJob]
     /\ source' = [source EXCEPT ![i] = ExpectedSource]
-    /\ UNCHANGED <<cancelRequested, workerAlive, orphaned, outcome,
-                   resultJob, resultSource, published>>
+    /\ UNCHANGED <<cancelRequested, cancelledWhileQueued, workerAlive, orphaned,
+                   outcome, resultJob, resultSource, published>>
 
 Start(i) ==
     /\ i \in AttemptIds
     /\ state[i] = "queued"
+    /\ ~cancelRequested[i]
     /\ state' = [state EXCEPT ![i] = "running"]
     /\ workerAlive' = [workerAlive EXCEPT ![i] = TRUE]
-    /\ UNCHANGED <<attempt, cancelRequested, orphaned, outcome, job, source,
-                   resultJob, resultSource, published>>
+    /\ UNCHANGED <<attempt, cancelRequested, cancelledWhileQueued, orphaned,
+                   outcome, job, source, resultJob, resultSource, published>>
 
 RequestCancel(i) ==
     /\ i \in AttemptIds
     /\ state[i] \in {"queued", "running"}
     /\ cancelRequested[i] = FALSE
     /\ cancelRequested' = [cancelRequested EXCEPT ![i] = TRUE]
+    /\ cancelledWhileQueued' = [cancelledWhileQueued EXCEPT ![i] = (state[i] = "queued")]
     /\ UNCHANGED <<state, attempt, workerAlive, orphaned, outcome, job,
                    source, resultJob, resultSource, published>>
 
@@ -65,7 +68,8 @@ Complete(i, result) ==
     /\ resultJob' = [resultJob EXCEPT ![i] = job[i]]
     /\ resultSource' = [resultSource EXCEPT ![i] = source[i]]
     /\ workerAlive' = [workerAlive EXCEPT ![i] = FALSE]
-    /\ UNCHANGED <<attempt, cancelRequested, orphaned, job, source, published>>
+    /\ UNCHANGED <<attempt, cancelRequested, cancelledWhileQueued, orphaned,
+                   job, source, published>>
 
 WrongIdentityPass(i) ==
     /\ InjectFalsePass
@@ -77,7 +81,8 @@ WrongIdentityPass(i) ==
     /\ resultJob' = [resultJob EXCEPT ![i] = ForeignJob]
     /\ resultSource' = [resultSource EXCEPT ![i] = ForeignSource]
     /\ workerAlive' = [workerAlive EXCEPT ![i] = FALSE]
-    /\ UNCHANGED <<attempt, cancelRequested, orphaned, job, source, published>>
+    /\ UNCHANGED <<attempt, cancelRequested, cancelledWhileQueued, orphaned,
+                   job, source, published>>
 
 WorkerLost(i) ==
     /\ i \in AttemptIds
@@ -85,8 +90,8 @@ WorkerLost(i) ==
     /\ workerAlive[i]
     /\ workerAlive' = [workerAlive EXCEPT ![i] = FALSE]
     /\ orphaned' = [orphaned EXCEPT ![i] = TRUE]
-    /\ UNCHANGED <<state, attempt, cancelRequested, outcome, job, source,
-                   resultJob, resultSource, published>>
+    /\ UNCHANGED <<state, attempt, cancelRequested, cancelledWhileQueued,
+                   outcome, job, source, resultJob, resultSource, published>>
 
 Recover(i) ==
     /\ i \in AttemptIds
@@ -95,8 +100,8 @@ Recover(i) ==
     /\ ~workerAlive[i]
     /\ state' = [state EXCEPT ![i] = "interrupted"]
     /\ orphaned' = [orphaned EXCEPT ![i] = FALSE]
-    /\ UNCHANGED <<attempt, cancelRequested, workerAlive, outcome, job,
-                   source, resultJob, resultSource, published>>
+    /\ UNCHANGED <<attempt, cancelRequested, cancelledWhileQueued, workerAlive,
+                   outcome, job, source, resultJob, resultSource, published>>
 
 Retry(from, to) ==
     /\ from \in AttemptIds
@@ -109,6 +114,7 @@ Retry(from, to) ==
     /\ state' = [state EXCEPT ![to] = "queued"]
     /\ attempt' = [attempt EXCEPT ![to] = attempt[from] + 1]
     /\ cancelRequested' = [cancelRequested EXCEPT ![to] = FALSE]
+    /\ cancelledWhileQueued' = [cancelledWhileQueued EXCEPT ![to] = FALSE]
     /\ workerAlive' = [workerAlive EXCEPT ![to] = FALSE]
     /\ orphaned' = [orphaned EXCEPT ![to] = FALSE]
     /\ outcome' = [outcome EXCEPT ![to] = "none"]
@@ -123,8 +129,9 @@ Publish(i) ==
     /\ state[i] = "done"
     /\ outcome[i] \in {"PASS", "FAIL", "BLOCKED"}
     /\ published' = i
-    /\ UNCHANGED <<state, attempt, cancelRequested, workerAlive, orphaned,
-                   outcome, job, source, resultJob, resultSource>>
+    /\ UNCHANGED <<state, attempt, cancelRequested, cancelledWhileQueued,
+                   workerAlive, orphaned, outcome, job, source, resultJob,
+                   resultSource>>
 
 Actions ==
     \/ \E i \in AttemptIds : Submit(i)
@@ -146,6 +153,7 @@ TypeOK ==
     /\ state \in [AttemptIds -> States]
     /\ attempt \in [AttemptIds -> 0..MaxAttempts]
     /\ cancelRequested \in [AttemptIds -> BOOLEAN]
+    /\ cancelledWhileQueued \in [AttemptIds -> BOOLEAN]
     /\ workerAlive \in [AttemptIds -> BOOLEAN]
     /\ orphaned \in [AttemptIds -> BOOLEAN]
     /\ outcome \in [AttemptIds -> Outcomes]
@@ -181,5 +189,10 @@ PublishedAttemptComplete ==
         /\ outcome[published] \in {"PASS", "FAIL", "BLOCKED"}
         /\ job[published] = ExpectedJob
         /\ source[published] = ExpectedSource
+
+CancelledQueuedNeverStarts ==
+    \A i \in AttemptIds : cancelledWhileQueued[i] =>
+        /\ state[i] # "running"
+        /\ ~workerAlive[i]
 
 ====

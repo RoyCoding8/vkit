@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from helpers import DRIVER, McpClient, git, scenario_check, vkit
+from helpers import DRIVER, PASSES, McpClient, git, scenario_check, vkit, write_manifest
 from vkit.runtime.paths import Project
 from vkit.core.query import Context, doctor, open_context, run_view, run_view_full, status
 from vkit.core.store import Store, write_json
@@ -194,6 +194,7 @@ def test_run_view_rejects_invalid_section_selectors(tmp_path, sections):
     with pytest.raises(ValueError, match="sections"):
         run_view(context, "example-run", sections=sections)
 
+
 def _install_formal_component(project, *, required=True, reserve="api::reserve"):
     path = project / "verification" / "manifest.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -254,8 +255,7 @@ def test_formal_source_and_policy_changes_make_evidence_stale(tmp_path, monkeypa
     project.mkdir()
     (project / "src").mkdir()
     (project / "src/allocation.rs").write_bytes(b"pub fn reserve() {}\r\n")
-    (project / "verification").mkdir()
-    (project / "verification/manifest.json").write_text(json.dumps({"schema_version": 3, "checks": []}), encoding="utf-8")
+    write_manifest(project, [])
     git(project, "init", "-q")
     git(project, "add", ".")
     git(project, "commit", "-qm", "initial")
@@ -280,8 +280,7 @@ def test_formal_setup_failure_is_a_blocked_status_and_doctor_finding(tmp_path, m
     project.mkdir()
     (project / "src").mkdir()
     (project / "src/allocation.rs").write_bytes(b"pub fn reserve() {}\r\n")
-    (project / "verification").mkdir()
-    (project / "verification/manifest.json").write_text(json.dumps({"schema_version": 3, "checks": []}), encoding="utf-8")
+    write_manifest(project, [])
     git(project, "init", "-q")
     git(project, "add", ".")
     git(project, "commit", "-qm", "initial")
@@ -305,7 +304,6 @@ def test_formal_setup_failure_is_a_blocked_status_and_doctor_finding(tmp_path, m
     assert "Docker or Verus unavailable" in checked["findings"][-1]["detail"]
 
 
-PASSES = DRIVER + 'report([("ok", True, "ok")])\n'
 GEN_DRIVER = DRIVER + 'report([("ok", open("generated/x.py", encoding="utf-8").read() == "y\\n", "gen")])\n'
 
 
@@ -314,20 +312,6 @@ def gen_check():
             "command": ["{{python}}", "generated/check_gen.py", "{{run_dir}}/result.json"],
             "required_scenarios": ["ok"], "inputs": ["generated/*"],
             "subject": {"paths": ["generated/x.py"], "digest": None}, "claim_id": "gen"}
-
-
-def test_status_names_closure_and_scope_claim_coverage_for_requested_paths(make_project):
-    project = make_project({"ok.py": PASSES, "generated/x.py": "y\n", "generated/check_gen.py": GEN_DRIVER},
-                           [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"]), gen_check()])
-    vkit(project, "check", "run", "--needed")
-    (project / "generated" / "credentials").write_text("k\n", encoding="utf-8")
-    out = status(open_context(project), paths=["ok.py", "generated/credentials"])
-    assert out["gate"]["verdict"] == "READY"
-    assert out["coverage_kinds"] == {"closure": ["ok.py"], "scope_claim": ["generated/credentials"]}
-    assert out["unmapped_paths"] == []
-    closure = status(open_context(project), paths=["ok.py"])
-    assert closure["gate"]["verdict"] == "READY"
-    assert closure["coverage_kinds"] == {"closure": ["ok.py"], "scope_claim": []}
 
 
 def test_session_status_computes_only_checks_reading_the_changed_paths(make_project, monkeypatch):
@@ -386,9 +370,7 @@ def test_session_status_surfaces_a_deleted_accepted_obligation(make_project):
                            [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"]),
                             scenario_check("gone", "ok.py", scenarios=["ok"], inputs=["ok.py"])])
     vkit(project, "check", "run", "--check", "ok", "--check", "gone")
-    (project / "verification" / "manifest.json").write_text(json.dumps({
-        "schema_version": 3, "description": "test project",
-        "checks": [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"])]}), encoding="utf-8")
+    write_manifest(project, [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"])])
     assert vkit(project, "accept", "--check", "ok", "--yes")[0] == 0
     out = status(open_context(project), paths=["ok.py"], session=True)
     assert out["gate"]["verdict"] == "REJECTED" and "obligation_removed" in out["gate"]["reason"]
@@ -431,11 +413,19 @@ def test_a_requested_path_falls_under_exactly_one_coverage_kind(make_project):
                            [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"]), gen_check()])
     vkit(project, "check", "run", "--needed")
     (project / "generated" / "credentials").write_text("k\n", encoding="utf-8")
-    out = status(open_context(project), paths=["ok.py", "generated/credentials", "README.md"])
-    kinds = out["coverage_kinds"]
-    assert kinds["closure"] == ["ok.py"] and kinds["scope_claim"] == ["generated/credentials"]
+    ctx = open_context(project)
+    out = status(ctx, paths=["ok.py", "generated/credentials", "README.md"])
+    assert out["coverage_kinds"] == {"closure": ["ok.py"], "scope_claim": ["generated/credentials"]}
     assert out["unmapped_paths"] == ["README.md"]
     assert out["gate"]["verdict"] == "READY_SCOPED"
+    covered = status(ctx, paths=["ok.py", "generated/credentials"])
+    assert covered["gate"]["verdict"] == "READY"
+    assert covered["coverage_kinds"] == {"closure": ["ok.py"], "scope_claim": ["generated/credentials"]}
+    assert covered["unmapped_paths"] == []
+    closure = status(ctx, paths=["ok.py"])
+    assert closure["gate"]["verdict"] == "READY"
+    assert closure["coverage_kinds"] == {"closure": ["ok.py"], "scope_claim": []}
+
 
 def test_run_view_ignores_symlinked_logs_and_handles_null_change_certification(tmp_path):
     store = Store(tmp_path / "state")

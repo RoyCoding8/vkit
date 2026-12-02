@@ -11,8 +11,10 @@ from typing import Any
 
 from vkit.core.outcome import Blocked, BlockedReason
 from . import pytest_adapter
+from ._common import refuse as _refuse
 from .obligation import CaseObligation, case_results, scenario_results
 from .spec import HypothesisSettings, PropertyCheck
+
 
 def _measured(document: dict) -> HypothesisSettings:
     """The generator settings a run reported; read from the report, not the manifest, because a
@@ -98,14 +100,13 @@ def interpret(raw: bytes, check: PropertyCheck) -> PropertyAdapterResult | Block
     """What the run established, or why it could not.
 
     Refusals are the pytest adapter's, plus `generator_absent` when a passing run reported no
-    generator settings: without them the sampled family is unknown. A failure needs no family.
+    generator settings and `generator_weakened` when measured bounds fall below the pinned ones.
     """
     if check.generator is None:
-        return Blocked(
-            BlockedReason.ARTIFACT_MALFORMED,
-            "generator_absent: a property check declares no generator settings, so "
-            "this run cannot say what family it sampled and cannot be property "
-            "evidence",
+        return _refuse(
+            "generator_absent", BlockedReason.ARTIFACT_MALFORMED,
+            "a property check declares no generator settings, so this run cannot say "
+            "what family it sampled and cannot be property evidence",
         )
     reading = pytest_adapter.interpret(raw, check)
     if isinstance(reading, Blocked):
@@ -116,27 +117,42 @@ def interpret(raw: bytes, check: PropertyCheck) -> PropertyAdapterResult | Block
         _measured(reported[test_id]) for test_id in check.required_tests
         if test_id in reported
     ]
-    measured = min(
-        measured_settings, key=lambda settings: settings.max_examples,
-    ) if measured_settings else None
+    min_examples = (
+        min(settings.max_examples for settings in measured_settings)
+        if measured_settings else None
+    )
+    min_steps = (
+        min(settings.stateful_step_count for settings in measured_settings)
+        if measured_settings else 0
+    )
 
-    if reading.is_pass and len(measured_settings) != len(check.required_tests):
-        unmeasured = [
-            test_id for test_id in check.required_tests if test_id not in reported
-        ]
-        return Blocked(
-            BlockedReason.SCENARIO_UNKNOWN,
-            "generator_absent: required case(s) reported no generator settings: "
-            f"{', '.join(unmeasured)}. The check declared a pinned generator family "
-            "and the run reported none, so a sampled family cannot be claimed for a "
-            "run that passed",
-        )
+    if reading.is_pass:
+        if len(measured_settings) != len(check.required_tests):
+            unmeasured = [
+                test_id for test_id in check.required_tests if test_id not in reported
+            ]
+            return _refuse(
+                "generator_absent", BlockedReason.SCENARIO_UNKNOWN,
+                f"required case(s) reported no generator settings: {', '.join(unmeasured)}. "
+                "The check declared a pinned generator family and the run reported none, "
+                "so a sampled family cannot be claimed for a run that passed",
+            )
+        if min_examples is None or min_examples < check.generator.max_examples:
+            return _refuse(
+                "generator_weakened", BlockedReason.SCENARIO_UNKNOWN,
+                f"the run sampled at most {min_examples} example(s), below the pinned "
+                f"minimum of {check.generator.max_examples}",
+            )
+        if (check.generator.stateful_step_count
+                and min_steps < check.generator.stateful_step_count):
+            return _refuse(
+                "generator_weakened", BlockedReason.SCENARIO_UNKNOWN,
+                f"the run used at most {min_steps} stateful step(s), below the pinned "
+                f"minimum of {check.generator.stateful_step_count}",
+            )
     return PropertyAdapterResult(
         reading=reading,
-        scope=TestedScope(
-            None if measured is None else measured.max_examples,
-            0 if measured is None else measured.stateful_step_count,
-        ),
+        scope=TestedScope(min_examples, min_steps),
     )
 
 
@@ -182,7 +198,8 @@ def pytest_configure(config: Any) -> None:  # noqa: D103 - a pytest plugin hook
     """Activate the pinned generator profile before collection, since `@given` captures settings at
     decoration time.
     """
-    from hypothesis import HealthCheck, settings
+    from hypothesis import HealthCheck, core, settings
+    from hypothesis.database import DirectoryBasedExampleDatabase
 
     raw = config.getoption(SETTINGS_FLAG, None)
     if not raw:
@@ -199,18 +216,37 @@ def pytest_configure(config: Any) -> None:  # noqa: D103 - a pytest plugin hook
             f"examples, which is the one field a property run cannot do without. "
             f"Got {document!r}"
         )
+    raw_health_checks = document.get("suppress_health_check", ())
+    if not isinstance(raw_health_checks, (list, tuple)):
+        raise SettingsRefused(
+            f"suppress_health_check must be a list of HealthCheck names, got {raw_health_checks!r}"
+        )
+    health_checks = []
+    for name in raw_health_checks:
+        if not isinstance(name, str) or not hasattr(HealthCheck, name):
+            raise SettingsRefused(f"unknown Hypothesis HealthCheck: {name!r}")
+        health_checks.append(getattr(HealthCheck, name))
     deadline = document.get("deadline")
-    pinned: dict = {
+    pinned: dict[str, Any] = {
         "max_examples": document["max_examples"],
         "deadline": None if deadline is None else timedelta(seconds=float(deadline)),
-        "suppress_health_check": tuple(
-            getattr(HealthCheck, name)
-            for name in document.get("suppress_health_check", ())
-            if hasattr(HealthCheck, name)
-        ),
+        "suppress_health_check": tuple(health_checks),
     }
     steps = document.get("stateful_step_count")
     if steps:
         pinned["stateful_step_count"] = int(steps)
+    if "replay_database" in document:
+        replay_db = document["replay_database"]
+        if replay_db is None or replay_db == "none":
+            pinned["database"] = None
+        elif isinstance(replay_db, str) and replay_db.strip():
+            pinned["database"] = DirectoryBasedExampleDatabase(replay_db)
+        else:
+            raise SettingsRefused(f"invalid replay_database: {replay_db!r}")
+    if "replay_seed" in document and document["replay_seed"] is not None:
+        seed = document["replay_seed"]
+        if type(seed) is not int:
+            raise SettingsRefused(f"replay_seed must be an integer, got {seed!r}")
+        core.global_force_seed = seed
     settings.register_profile(VKIT_PROFILE, **pinned)
     settings.load_profile(VKIT_PROFILE)

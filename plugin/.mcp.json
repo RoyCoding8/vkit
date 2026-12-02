@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "vkit": {
-      "command": "vkit",
-      "args": ["mcp", "serve", "--project", "${user_config.project_root}"]
+      "command": "${user_config.python}",
+      "args": ["-m", "vkit.cli", "mcp", "serve", "--project", "${user_config.project_root}"]
     }
   }
 }

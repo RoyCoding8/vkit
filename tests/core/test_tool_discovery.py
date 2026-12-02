@@ -7,8 +7,8 @@ import pytest
 
 from helpers import DRIVER, McpClient, scenario_check, vkit
 from vkit.mcp import Server
-from vkit.runtime.paths import open_project
-from vkit.console.settings import Settings, load_settings, save_settings
+from vkit.runtime.paths import Project, open_project
+from vkit.console.settings import Settings, SettingsFileError, load_settings, save_settings, settings_path
 
 
 def _project(make_project):
@@ -197,12 +197,25 @@ def test_disabled_tool_and_wrappers_remain_when_all_categories_are_off(make_proj
     {"disabled_categories": ["unknown"]}, {"disabled_categories": ["safety", "safety"]},
     {"mcp_categories": ["unknown"]}, {"mcp_categories": "safety"}, {"mcp_exposure": "auto"},
 ])
-def test_invalid_visibility_fails_closed_without_rewriting(make_project, patch):
+def test_invalid_visibility_fails_closed_without_rewriting(tmp_path, patch):
+    project = Project(tmp_path, tmp_path / ".git")
+    path = settings_path(project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    config = {"version": 1, "theme": "system", "sidebar_collapsed": False,
+              "refresh_seconds": 2, "history_limit": 50, **patch}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    before = path.read_bytes()
+    with pytest.raises(SettingsFileError, match="invalid settings"):
+        load_settings(project)
+    assert path.read_bytes() == before
+
+
+def test_mcp_serve_exits_2_on_invalid_settings(make_project):
     project = _project(make_project)
     path = project / ".git" / "vkit" / "config.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     config = {"version": 1, "theme": "system", "sidebar_collapsed": False,
-              "refresh_seconds": 2, "history_limit": 50, **patch}
+              "refresh_seconds": 2, "history_limit": 50, "mcp_exposure": "auto"}
     path.write_text(json.dumps(config), encoding="utf-8")
     before = path.read_bytes()
     code, body = vkit(project, "mcp", "serve")
@@ -211,8 +224,6 @@ def test_invalid_visibility_fails_closed_without_rewriting(make_project, patch):
 
 
 def test_saved_retired_categories_migrate_without_widening_agent_scope(make_project):
-    from vkit.console.settings import load_settings
-
     project = _project(make_project)
     path = project / ".git/vkit/config.json"
     path.parent.mkdir(parents=True, exist_ok=True)

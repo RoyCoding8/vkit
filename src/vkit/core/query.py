@@ -102,6 +102,8 @@ def status(ctx: Context, paths: Iterable[str] = (), session: bool = False) -> di
     wanted = [p.replace("\\", "/") for p in paths]
     candidates = None
     registered: set[str] | None = None
+    full_ctx = ctx
+    full: Snapshot | None = None
     if session and wanted and ctx.manifest is not None:
         registered = set(ctx.manifest.checks)
         candidates = {i: c for i, c in ctx.manifest.checks.items()
@@ -122,7 +124,22 @@ def status(ctx: Context, paths: Iterable[str] = (), session: bool = False) -> di
     all_formal = formal_states(ctx)
     by_id = {s.check.id: s for s in all_states}
     shown = [s for s in all_states if not wanted or any(s.inputs.covers(p) for p in wanted)]
-    features, feature_error = _features(ctx, by_id)
+    all_by_id = by_id
+    if candidates is not None and full_ctx.manifest is not None:
+        try:
+            loaded_features = load_features(ctx.project.root)
+        except FeatureError:
+            loaded_features = []
+        shown_ids = {s.check.id for s in shown}
+        needed: set[str] = set()
+        for feat in loaded_features:
+            if shown_ids & set(feat.covered_by) or any(matches(p, e) for p in wanted for e in feat.entry_points):
+                needed.update(c for c in feat.covered_by if c in full_ctx.manifest.checks and c not in by_id)
+        if needed:
+            extra = {i: full_ctx.manifest.checks[i] for i in needed}
+            extra_states = states(replace(full_ctx, manifest=replace(full_ctx.manifest, checks=extra), snapshot=full))
+            all_by_id = {**by_id, **{s.check.id: s for s in extra_states}}
+    features, feature_error = _features(ctx, all_by_id)
     if wanted:
         ids = {s.check.id for s in shown}
         features = [f for f in features if ids & set(f["covered_by"])

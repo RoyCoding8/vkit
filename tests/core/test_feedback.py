@@ -5,7 +5,6 @@ import pytest
 
 from helpers import McpClient, vkit
 from vkit.core.feedback import collect, submit
-from vkit.runtime.paths import open_project
 from vkit.core.store import Store
 
 
@@ -55,8 +54,8 @@ def test_real_mcp_feedback_is_append_only_bounded_and_prioritizes_formal(make_pr
         client.close()
 
 
-def test_concurrent_feedback_deduplicates_complete_markdown(make_project):
-    store = Store.of(open_project(make_project({}, [], accept=False)))
+def test_concurrent_feedback_deduplicates_complete_markdown(tmp_path):
+    store = Store(tmp_path / "state")
     with ThreadPoolExecutor(max_workers=4) as workers:
         entries = list(workers.map(lambda _: submit(store, REQUEST), range(12)))
     assert len({entry["id"] for entry in entries}) == 1
@@ -65,8 +64,8 @@ def test_concurrent_feedback_deduplicates_complete_markdown(make_project):
     assert not list((store.root / "feedback").glob("*.tmp"))
 
 
-def test_feedback_collision_cannot_read_a_link_or_directory(make_project, tmp_path):
-    store = Store.of(open_project(make_project({}, [], accept=False)))
+def test_feedback_collision_cannot_read_a_link_or_directory(tmp_path):
+    store = Store(tmp_path / "state")
     entry = submit(store, REQUEST)
     path = Path(entry["path"])
     path.unlink()
@@ -87,8 +86,8 @@ def test_feedback_collision_cannot_read_a_link_or_directory(make_project, tmp_pa
 
 @pytest.mark.parametrize("change", [{"task": " "}, {"benefit": "x" * 2001},
                                      {"kind": "test"}, {"run_id": "missing"}])
-def test_feedback_rejects_incomplete_or_unbound_requests(make_project, change):
-    store = Store.of(open_project(make_project({}, [], accept=False)))
+def test_feedback_rejects_incomplete_or_unbound_requests(tmp_path, change):
+    store = Store(tmp_path / "state")
     with pytest.raises(ValueError):
         submit(store, {**REQUEST, **change})
     assert collect(store)["total"] == 0

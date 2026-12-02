@@ -181,7 +181,8 @@ def _bind_captured_policy(
             raise ValueError(
                 f"target {artifact.role} artifact hash does not match accepted intent"
             )
-        if candidate_artifact.raw_sha256 != artifact.sha256:
+        if (candidate_artifact.raw_sha256 != artifact.sha256
+                or candidate_artifact.mode != target_artifact.mode):
             raise ValueError(
                 f"candidate {artifact.role} artifact differs from accepted intent"
             )

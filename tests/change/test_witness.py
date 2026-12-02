@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,14 +7,13 @@ from pathlib import Path
 import pytest
 from hypothesis import given, settings, strategies as st
 
-from vkit.change.certification import (
-    ChangeCertificationRequest,
-    FiniteContract,
-    FiniteDomain,
-    IntentRevision,
-    OutputRow,
-    SemanticArtifact,
+from tests.change._helpers import (
+    contract_json,
+    domain_json,
+    make_intent_revision,
+    sha256_bytes as _sha,
 )
+from vkit.change.certification import ChangeCertificationRequest
 from vkit.change.intent import BoundChangeRequest
 from vkit.change.witness import (
     ArtifactRef,
@@ -34,29 +32,14 @@ from vkit.change.witness import (
     parse_witness,
 )
 
-
-def _sha(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
-
-
 _RUNTIME_IDENTITY = b'{"compiler":"fixture rustc"}'
 
 
 def _binding(**changes: str) -> WitnessBinding:
-    domain = FiniteDomain(
-        "SC-03/u32", ("10",), ("before=10,after=9",), "a" * 64, "b" * 64, "c" * 64
-    )
-    contract = FiniteContract(domain, ("10",), (OutputRow("10", ("before=10,after=9",)),))
-    intent = IntentRevision(
-        "SC-03 fixture", "The upper cap is ten.", contract,
-        (
-            SemanticArtifact("binding", "binding.json", "d" * 64),
-            SemanticArtifact("codec", "codec.json", domain.codec_sha256),
-            SemanticArtifact("observation", "observation.json", domain.observation_sha256),
-            SemanticArtifact("environment", "environment.json", domain.environment_sha256),
-        ),
-    )
-    request = ChangeCertificationRequest("0" * 40, "1" * 40, intent.digest, contract)
+    dom = domain_json(binding="SC-03/u32", inputs=("10",), observations=("before=10,after=9",))
+    ctr = contract_json({"10": ["before=10,after=9"]}, admissible=("10",), domain_raw=dom)
+    intent = make_intent_revision(ctr, source="SC-03 fixture", statement="The upper cap is ten.")
+    request = ChangeCertificationRequest("0" * 40, "1" * 40, intent.digest, intent.contract)
     bound = BoundChangeRequest(
         request, intent, "2" * 40, "3" * 40, "4" * 40, "5" * 40, "6" * 64, "7" * 64
     )

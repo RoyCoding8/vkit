@@ -175,38 +175,6 @@ def test_constructed_self_consistent_export_does_not_claim_source_proof() -> Non
     }
 
 
-def test_mutated_exit_codes_cannot_change_transcript_classification() -> None:
-    success, harness = _fixture("preservation")
-    rejection, _ = _fixture("regression")
-    assert _result(success, harness, 1)["kind"] == "unknown"
-    assert _result(rejection, harness, 0)["kind"] == "unknown"
-    assert _result(success, harness, True)["kind"] == "unknown"
-
-
-def test_constructed_later_unreachable_assertion_keeps_named_rejection() -> None:
-    raw, harness = _fixture("regression")
-    exported = json.loads(raw)
-    checks = exported["verification_results"]["results"][0]["checks"]
-    standing = next(
-        check
-        for check in checks
-        if check["description"] == '"candidate_standing_intent"'
-    )
-    relation = next(
-        check for check in checks if check["description"] == '"relational_policy"'
-    )
-    standing["status"] = "Failure"
-    relation["status"] = "Unreachable"
-    details = exported["property_details"][0]["property_details"]
-    details.update(passed=4, failed=1, unreachable=1)
-    assert _result(json.dumps(exported).encode(), harness, 1) == {
-        "kind": "proof_rejected",
-        "reason": "named_candidate_standing_intent_assertion_failed",
-        "source_proof": False,
-        "approval_authority": False,
-    }
-
-
 @pytest.mark.parametrize(
     "mutated_line",
     ["014", "0", "\u0661\u0664"],

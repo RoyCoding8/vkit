@@ -106,10 +106,11 @@ def test_session_start_records_a_base_commit_and_stop_scopes_to_the_changed_path
     project = make_project({"ok.py": PASSES, "README.md": "run lookup\n"},
                            [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"])])
     vkit(project, "check", "run", "--check", "ok")
-    hook(project, "SessionStart", {})
-    assert (open_project(project).git_common_dir / "vkit" / "session_base.txt").is_file()
+    hook(project, "SessionStart", {"session_id": "sess-alpha"})
+    sessions_dir = open_project(project).git_common_dir / "vkit" / "sessions"
+    assert list(sessions_dir.glob("*.txt"))
     (project / "README.md").write_text("changed\n", encoding="utf-8")
-    response = hook(project, "Stop", {})
+    response = hook(project, "Stop", {"session_id": "sess-alpha"})
     assert "decision" not in response
     assert "READY_SCOPED" in response["systemMessage"] and "README.md" in response["systemMessage"]
 
@@ -123,3 +124,19 @@ def test_stop_without_a_session_base_falls_back_to_the_full_gate_and_notes_it(ma
     assert hook(project, "Stop", {}) == {}
     log = open_project(project).git_common_dir / "vkit" / "telemetry.jsonl"
     assert "session_base_missing" in log.read_text(encoding="utf-8")
+
+
+def test_parallel_session_ids_and_fresh_blocked_are_isolated_and_blocking(make_project):
+    from vkit.runtime.paths import open_project
+
+    project = make_project({"ok.py": PASSES}, [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"])],
+                           accept=False)
+    hook(project, "SessionStart", {"session_id": "sess-one"})
+    hook(project, "SessionStart", {"session_id": "sess-two"})
+    sessions = list((open_project(project).git_common_dir / "vkit" / "sessions").glob("*.txt"))
+    assert len(sessions) == 2
+
+    spec = importlib.util.spec_from_file_location("vkit_hook", HOOK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert "fresh_blocked" in module.BLOCKING

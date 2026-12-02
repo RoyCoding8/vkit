@@ -4,6 +4,7 @@ in its output; neither alone decides.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from vkit.core.outcome import Blocked, BlockedReason, ScenarioResult
+from ._common import refuse as _refuse
 from .obligation import PropertyObligation, obligation_to_json
 from .spec import TlcCheck
 
@@ -62,11 +64,6 @@ _DEPTH = re.compile(r"depth of the complete state graph search is ([\d,]+)")
 TRACE_LIMIT = 6000
 
 
-def _refuse(token: str, reason: BlockedReason, detail: str) -> Blocked:
-    """A BLOCKED whose detail leads with a stable token that callers and tests match on."""
-    return Blocked(reason, f"{token}: {detail}")
-
-
 @dataclass(frozen=True)
 class TlcRun:
     """A report that passed every shape check in `_read`."""
@@ -84,6 +81,7 @@ class TlcRun:
     witness_validation: dict[str, Any] | None
     trace_artifact: str | None
     validation_artifact: str | None
+    config_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -168,20 +166,19 @@ def argv_for(check: TlcCheck, run_dir: Path, python: str | None) -> tuple[str, .
     `java` process exists.
     """
     interpreter = python or sys.executable
-    variant = getattr(check, "variant", None) or check
     root = Path(check.cwd)
-    tool = variant.toolchain.tool
+    tool = check.toolchain.tool
     java, jar = _tool_paths(tool)
-    fingerprint = variant.fingerprint
+    fingerprint = check.fingerprint
     return (
         interpreter, str(_runner_path()),
         "--java", java,
         "--jar", jar,
-        "--jar-sha256", variant.toolchain.jar_sha256 or "",
-        "--expected-version", variant.toolchain.version or "",
-        "--model", variant.model.module,
-        "--model-path", variant.model.path,
-        "--config", variant.config,
+        "--jar-sha256", check.toolchain.jar_sha256 or "",
+        "--expected-version", check.toolchain.version or "",
+        "--model", check.model.module,
+        "--model-path", check.model.path,
+        "--config", check.config,
         "--root", str(root.resolve()),
         "--constants-from-config", str(fingerprint.constants_from_config).lower(),
         "--checksum-states", str(fingerprint.checksum_states).lower(),
@@ -208,13 +205,17 @@ def _runner_path() -> Path:
     return Path(__file__).resolve().parent / "tlc_runner.py"
 
 
-def interpret(raw: bytes, check: TlcCheck) -> AdapterResult | Blocked:
+def interpret(
+    raw: bytes,
+    check: TlcCheck,
+    *,
+    config_text: str | None = None,
+) -> AdapterResult | Blocked:
     """What one TLC run established, or why it established nothing."""
-    variant = getattr(check, "variant", None) or check
     expected_fingerprint = (
-        variant.fingerprint.constants_from_config,
-        variant.fingerprint.checksum_states,
-        variant.fingerprint.workers,
+        check.fingerprint.constants_from_config,
+        check.fingerprint.checksum_states,
+        check.fingerprint.workers,
     )
     if expected_fingerprint != SUPPORTED_FINGERPRINT:
         return _refuse(
@@ -222,14 +223,14 @@ def interpret(raw: bytes, check: TlcCheck) -> AdapterResult | Blocked:
             f"the check declares fingerprint settings {expected_fingerprint!r}; "
             f"this runner supports only {SUPPORTED_FINGERPRINT!r}",
         )
-    expected_version = variant.toolchain.version
+    expected_version = check.toolchain.version
     if not isinstance(expected_version, str) or not expected_version.strip():
         return _refuse(
             "toolchain_unpinned", BlockedReason.TOOL_MISSING,
             "the check declares no TLC version, so the checker that explored the "
             "model is unknown",
         )
-    if not variant.toolchain.jar_sha256:
+    if not check.toolchain.jar_sha256:
         return _refuse(
             "jar_unpinned", BlockedReason.TOOL_MISSING,
             "the check declares no tla2tools jar digest, so the checker that "
@@ -239,17 +240,17 @@ def interpret(raw: bytes, check: TlcCheck) -> AdapterResult | Blocked:
     if isinstance(report, Blocked):
         return report
 
-    if report.model != variant.model.module:
+    if report.model != check.model.module:
         return _refuse(
             "model_mismatch", BlockedReason.ARTIFACT_MALFORMED,
-            f"the check names model {variant.model.module!r}, but the report names "
+            f"the check names model {check.model.module!r}, but the report names "
             f"{report.model!r}",
         )
-    if report.model_path != variant.model.path or report.config != variant.config:
+    if report.model_path != check.model.path or report.config != check.config:
         return _refuse(
             "source_path_mismatch", BlockedReason.ARTIFACT_MALFORMED,
-            f"the check names model path {variant.model.path!r} and config "
-            f"{variant.config!r}, but the report names model path "
+            f"the check names model path {check.model.path!r} and config "
+            f"{check.config!r}, but the report names model path "
             f"{report.model_path!r} and config {report.config!r}",
         )
     if report.fingerprint != expected_fingerprint:
@@ -258,11 +259,11 @@ def interpret(raw: bytes, check: TlcCheck) -> AdapterResult | Blocked:
             f"the check declares fingerprint settings {expected_fingerprint!r}, "
             f"but the report records {report.fingerprint!r}",
         )
-    if report.jar_sha256 != variant.toolchain.jar_sha256:
+    if report.jar_sha256 != check.toolchain.jar_sha256:
         return _refuse(
             "jar_mismatch", BlockedReason.PREREQUISITE_MISSING,
             f"the check pins tla2tools.jar sha256 "
-            f"{variant.toolchain.jar_sha256}, but the report records "
+            f"{check.toolchain.jar_sha256}, but the report records "
             f"{report.jar_sha256}",
         )
     actual_version = _tlc_version(report.tool_version)
@@ -329,12 +330,27 @@ def interpret(raw: bytes, check: TlcCheck) -> AdapterResult | Blocked:
                 "rather than being cut off between the two.",
             )
 
-    text = _config_text(check, variant)
-    if isinstance(text, Blocked):
-        return text
+    if config_text is not None:
+        config_bytes = config_text.encode("utf-8")
+        text = config_text.replace("\r\n", "\n")
+    else:
+        loaded = _config_bytes(check)
+        if isinstance(loaded, Blocked):
+            return loaded
+        config_bytes = loaded
+        text = config_bytes.replace(b"\r\n", b"\n").decode("utf-8", "replace")
+
+    if report.config_sha256 is not None:
+        actual_config_sha256 = hashlib.sha256(config_bytes).hexdigest()
+        if actual_config_sha256 != report.config_sha256:
+            return _refuse(
+                "source_changed", BlockedReason.SOURCE_CHANGED,
+                f"the config file measured {actual_config_sha256} and the run read "
+                f"{report.config_sha256}; the config changed since TLC ran",
+            )
 
     checked = _checked_properties(text)
-    required = {obligation.property_name for obligation in variant.properties}
+    required = {obligation.property_name for obligation in check.properties}
     unchecked = sorted(required - set(checked))
     if unchecked:
         return _refuse(
@@ -344,20 +360,20 @@ def interpret(raw: bytes, check: TlcCheck) -> AdapterResult | Blocked:
             "A property the run never checked cannot be discharged by it.",
         )
 
-    bounds = _bounds(text, variant)
+    bounds = _bounds(text, check)
     if isinstance(bounds, Blocked):
         return bounds
 
     if violated:
-        return _failed_property(variant, _violation_trace(report.stdout), report, exploration, text)
+        return _failed_property(check, _violation_trace(report.stdout), report, exploration, text)
 
     return AdapterResult(
-        tuple(variant.properties), (), variant.model.module, report.tool_version, exploration,
-        _logical_trust(variant, report, text),
+        tuple(check.properties), (), check.model.module, report.tool_version, exploration,
+        _logical_trust(check, report, text),
     )
 
 
-def _failed_property(variant: TlcCheck, trace: str, report: TlcRun,
+def _failed_property(check: TlcCheck, trace: str, report: TlcRun,
                      exploration: Exploration, config_text: str) -> AdapterResult | Blocked:
     """Attribute and validate one finite safety witness, or refuse to call it a refutation."""
     match = re.search(
@@ -377,7 +393,7 @@ def _failed_property(variant: TlcCheck, trace: str, report: TlcRun,
             "traces are validated by this adapter; the raw checker output remains available",
         )
     failures = [
-        obligation for obligation in variant.properties
+        obligation for obligation in check.properties
         if obligation.property_name == match.group(2)
     ]
     if len(failures) != 1:
@@ -401,6 +417,13 @@ def _failed_property(variant: TlcCheck, trace: str, report: TlcRun,
             f"replayed as the same state sequence against the frozen model and config: {reason}; "
             "the raw checker output remains available",
         )
+    required_keys = ("method", "property", "state_sequence_sha256", "minimization")
+    missing_keys = [key for key in required_keys if key not in validation]
+    if missing_keys:
+        return _refuse(
+            "report_malformed", BlockedReason.ARTIFACT_MALFORMED,
+            f"the validated witness record is missing required field(s): {', '.join(missing_keys)}",
+        )
     witness = {
         "artifact": report.trace_artifact,
         "validation_artifact": report.validation_artifact,
@@ -415,22 +438,22 @@ def _failed_property(variant: TlcCheck, trace: str, report: TlcRun,
         "source_locations_truncated": validation.get("source_locations_truncated", False),
     }
     return AdapterResult(
-        (), ((failures[0], trace, witness),), variant.model.module, report.tool_version, exploration,
-        _logical_trust(variant, report, config_text),
+        (), ((failures[0], trace, witness),), check.model.module, report.tool_version, exploration,
+        _logical_trust(check, report, config_text),
     )
 
 
-def _logical_trust(variant: TlcCheck, report: TlcRun, config_text: str) -> dict[str, Any]:
+def _logical_trust(check: TlcCheck, report: TlcRun, config_text: str) -> dict[str, Any]:
     """Facts about this bounded TLC run; unreported trust facts stay explicitly unknown."""
     items = [
-        {"kind": "model", "module": variant.model.module, "path": variant.model.path},
-        {"kind": "config", "path": variant.config},
+        {"kind": "model", "module": check.model.module, "path": check.model.path},
+        {"kind": "config", "path": check.config},
         {"kind": "properties", "names": list(_checked_properties(config_text))},
-        {"kind": "bounds", "values": dict(variant.bounds.as_pairs)},
+        {"kind": "bounds", "values": dict(check.bounds.as_pairs)},
         {"kind": "fingerprint", "constants_from_config": report.fingerprint[0],
          "checksum_states": report.fingerprint[1], "workers": report.fingerprint[2]},
     ]
-    properties = [p.property_name for p in variant.properties]
+    properties = [p.property_name for p in check.properties]
     return {
         "schema_version": 1,
         "engine": {"name": "TLC", "version": report.tool_version},
@@ -496,17 +519,16 @@ def _tail(blob: str) -> str:
     return "\n".join([line for line in blob.splitlines() if line.strip()][-15:])[:2000]
 
 
-def _config_text(check: Any, variant: TlcCheck) -> str | Blocked:
-    """The config file TLC was pointed at, read from disk rather than from the check's declaration.
-    """
-    path = Path(check.cwd) / variant.config
+def _config_bytes(check: TlcCheck) -> bytes | Blocked:
+    """The config file TLC was pointed at, read from disk rather than from the check's declaration."""
+    path = Path(check.cwd) / check.config
     if not path.is_file():
         return _refuse(
             "bounds_unresolved", BlockedReason.ARTIFACT_MISSING,
             f"the config {path} does not exist, so there is no recorded "
             "configuration for this model result",
         )
-    return path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8", "replace")
+    return path.read_bytes()
 
 
 _CONFIG_KEYWORDS = (
@@ -516,8 +538,8 @@ _CONFIG_KEYWORDS = (
 
 
 def _strip_tla_comments(config_text: str) -> str:
-    text = re.sub(r"\(\*.*?\*\)", "", config_text, flags=re.DOTALL)
-    return re.sub(r"\\\*[^\n]*", "", text)
+    text = re.sub(r"\\\*[^\n]*", "", config_text)
+    return re.sub(r"\(\*.*?\*\)", "", text, flags=re.DOTALL)
 
 
 def _checked_properties(config_text: str) -> tuple[str, ...]:
@@ -540,12 +562,12 @@ def _checked_properties(config_text: str) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _bounds(config_text: str, variant: TlcCheck) -> dict | Blocked:
+def _bounds(config_text: str, check: TlcCheck) -> dict | Blocked:
     """Each pinned bound checked against the config that set it; a bound the config does not
     assign, or contradicts, is refused.
     """
     assigned = _constants(config_text)
-    unresolved = sorted(name for name, _ in variant.bounds.as_pairs if name not in assigned)
+    unresolved = sorted(name for name, _ in check.bounds.as_pairs if name not in assigned)
     if unresolved:
         return _refuse(
             "bounds_unresolved", BlockedReason.ARTIFACT_MALFORMED,
@@ -556,7 +578,7 @@ def _bounds(config_text: str, variant: TlcCheck) -> dict | Blocked:
         )
     mismatched = sorted(
         f"{name}={value} (config has {assigned[name]})"
-        for name, value in variant.bounds.as_pairs
+        for name, value in check.bounds.as_pairs
         if value != assigned[name]
     )
     if mismatched:
@@ -567,7 +589,7 @@ def _bounds(config_text: str, variant: TlcCheck) -> dict | Blocked:
             "claim, and reporting it under the declared one is the lie this "
             "reader's existence prevents.",
         )
-    return dict(variant.bounds.as_pairs)
+    return dict(check.bounds.as_pairs)
 
 
 def _constants(config_text: str) -> dict[str, int]:
@@ -597,15 +619,21 @@ def _cardinality(value: str) -> int:
     if ".." in text:
         low, _, high = text.partition("..")
         try:
-            return int(high.strip()) - int(low.strip()) + 1
+            return max(0, int(high.strip()) - int(low.strip()) + 1)
         except ValueError:
             return -1
     if re.fullmatch(r"-?\d+", text):
         return 1
-    inner = text.strip().strip("{}").strip()
-    if not inner:
-        return 0
-    return len([part for part in inner.split(",") if part.strip()])
+    if text.startswith("{") and text.endswith("}"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return 0
+        if "{" in inner or "}" in inner:
+            return -1
+        return len([part for part in inner.split(",") if part.strip()])
+    if "{" in text or "}" in text:
+        return -1
+    return 1 if text else 0
 
 
 def _read(raw: bytes) -> TlcRun | Blocked:
@@ -693,6 +721,17 @@ def _read(raw: bytes) -> TlcRun | Blocked:
         if value is not None and (not isinstance(value, str) or Path(value).name != value):
             return _refuse("report_malformed", BlockedReason.ARTIFACT_MALFORMED,
                            f"{name} is not a safe artifact name")
+    source_identity = document.get("source_identity")
+    config_sha256: str | None = None
+    if source_identity is not None:
+        if (not isinstance(source_identity, dict)
+                or not isinstance(source_identity.get("config_sha256"), str)
+                or not source_identity.get("config_sha256")):
+            return _refuse(
+                "report_malformed", BlockedReason.ARTIFACT_MALFORMED,
+                "the report's source_identity does not record a valid config_sha256",
+            )
+        config_sha256 = source_identity["config_sha256"]
     return TlcRun(
         str(document.get("model", "")),
         str(document.get("model_path", "")),
@@ -708,6 +747,7 @@ def _read(raw: bytes) -> TlcRun | Blocked:
         witness_validation,
         trace_artifact,
         validation_artifact,
+        config_sha256=config_sha256,
     )
 
 

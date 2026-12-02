@@ -33,8 +33,9 @@ pytest.importorskip("tree_sitter_rust")
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "kani-results"
 
 
-def _delegated_inputs(tmp_path):
-    root, target, request = _fixture(tmp_path)
+@pytest.fixture(scope="module")
+def delegated_inputs(tmp_path_factory):
+    root, target, request = _fixture(tmp_path_factory.mktemp("delegated"))
     ordinary = prepare_rust_relational(open_project(root), request, trusted_target_oid=target)
     intent = ordinary.bound.intent
     domain = intent.contract.domain
@@ -60,11 +61,6 @@ def _delegated_inputs(tmp_path):
     return bound, ordinary.base, ordinary.candidate
 
 
-def _delegated_program(tmp_path, purpose="candidate_claim_satisfaction"):
-    bound, base, candidate = _delegated_inputs(tmp_path)
-    return prepare_rust_claim_program(bound, base, candidate, purpose=purpose)
-
-
 def _qualified_fixture(name: str, harness: bytes) -> tuple[bytes, int]:
     raw = json.loads((FIXTURES / name / "kani-results.json").read_bytes())
     lines = harness.decode("utf-8").splitlines()
@@ -88,8 +84,8 @@ def _qualified_fixture(name: str, harness: bytes) -> tuple[bytes, int]:
     return json.dumps(raw).encode(), 1 if name == "regression" else 0
 
 
-def test_claim_and_control_programs_have_distinct_bound_harnesses(tmp_path):
-    bound, base, candidate = _delegated_inputs(tmp_path)
+def test_claim_and_control_programs_have_distinct_bound_harnesses(delegated_inputs):
+    bound, base, candidate = delegated_inputs
     satisfaction = prepare_rust_claim_program(
         bound, base, candidate, purpose="candidate_claim_satisfaction",
     )
@@ -139,9 +135,10 @@ def test_claim_and_control_programs_have_distinct_bound_harnesses(tmp_path):
     ],
 )
 def test_claim_harnesses_remain_inside_strict_kani_decoder(
-    tmp_path, fixture, purpose, expected,
+    delegated_inputs, fixture, purpose, expected,
 ):
-    program = _delegated_program(tmp_path, purpose)
+    bound, base, candidate = delegated_inputs
+    program = prepare_rust_claim_program(bound, base, candidate, purpose=purpose)
     raw, exit_code = _qualified_fixture(fixture, program.harness)
 
     outcome = classify_kani_result(raw, exit_code=exit_code, harness=program.harness)
@@ -162,8 +159,8 @@ def test_claim_factory_rejects_unbound_ordinary_program(tmp_path):
         )
 
 
-def test_claim_and_relational_executor_entry_points_reject_cross_purpose_programs(tmp_path):
-    bound, base, candidate = _delegated_inputs(tmp_path)
+def test_claim_and_relational_executor_entry_points_reject_cross_purpose_programs(delegated_inputs, tmp_path):
+    bound, base, candidate = delegated_inputs
     satisfaction = prepare_rust_claim_program(
         bound, base, candidate, purpose="candidate_claim_satisfaction",
     )
@@ -183,10 +180,10 @@ def test_claim_and_relational_executor_entry_points_reject_cross_purpose_program
         )
 
 
-def test_claim_factory_does_not_build_relational_harness(tmp_path, monkeypatch):
+def test_claim_factory_does_not_build_relational_harness(delegated_inputs, monkeypatch):
     from vkit.rust import rust_relational
 
-    bound, base, candidate = _delegated_inputs(tmp_path)
+    bound, base, candidate = delegated_inputs
 
     def fail_if_called(*args, **kwargs):
         raise AssertionError("relational _harness should not be called for claim programs")

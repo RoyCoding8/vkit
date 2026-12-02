@@ -24,6 +24,8 @@ from vkit.runtime.nowindow import hidden_window  # noqa: E402
 from vkit.verifiers.tlc_witness import same_state_sequence, source_locations, trace_states, without_internal_state  # noqa: E402
 
 OUTPUT_LIMIT = 40000
+HEAD_LIMIT = 8000
+TAIL_LIMIT = 32000
 TRACE_REPLAY_TIMEOUT_SECONDS = 5
 TRACE_MINIMIZATION_SECONDS = 12.0
 TRACE_MINIMIZATION_MAX_ATTEMPTS = 12
@@ -38,6 +40,15 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _truncate(text: str) -> str:
+    """Keep the leading version banner and the trailing completion summary or violation trace."""
+    if len(text) <= OUTPUT_LIMIT:
+        return text
+    marker = "\n...[truncated]...\n"
+    tail_budget = max(0, TAIL_LIMIT - len(marker))
+    return text[:HEAD_LIMIT] + marker + text[-tail_budget:]
+
+
 def _run(argv: list[str], cwd: Path, timeout: float = 7200) -> dict:
     done = subprocess.run(
         argv, cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace",
@@ -46,8 +57,8 @@ def _run(argv: list[str], cwd: Path, timeout: float = 7200) -> dict:
     return {
         "argv": list(argv),
         "exit_code": int(done.returncode),
-        "stdout": (done.stdout or "")[:OUTPUT_LIMIT],
-        "stderr": (done.stderr or "")[:OUTPUT_LIMIT],
+        "stdout": _truncate(done.stdout or ""),
+        "stderr": _truncate(done.stderr or ""),
     }
 
 
@@ -276,7 +287,7 @@ def main(argv: list[str]) -> int:
         report["complete"] = False
         report["failure"] = f"the TLC toolchain could not be launched: {exc}"
         return _write(report, Path(args.report))
-    source_identity = ( _digest(model_source), _digest(config_source) )
+    source_identity = (_digest(model_source), _digest(config_source))
     report["source_identity"] = {
         "model_sha256": source_identity[0],
         "config_sha256": source_identity[1],

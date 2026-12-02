@@ -328,6 +328,7 @@ def _run_prepared_change_analysis(
         timeout_seconds=timeout_seconds,
         max_shrink_trials=max_shrink_trials,
         should_cancel=should_cancel,
+        shrink_domain=bound.intent.contract.admissible_inputs,
     )
     output_root = Path(output_dir).absolute()
     paired_path = _retained_path(output_root, "paired-report.json")

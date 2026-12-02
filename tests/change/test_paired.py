@@ -1,79 +1,25 @@
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import shutil
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from hypothesis import given, settings, strategies as st
 
-from helpers import NO_WINDOW, git
+from tests.change._helpers import (
+    build_paired_repo as _repository,
+    git_output as _git_output,
+    json_bytes as _json_bytes,
+    sha256_bytes as _sha,
+)
 from vkit.change import paired as paired_module
-from vkit.change.certification import IntentRevision
 from vkit.change.paired import run_paired_execution
+from vkit.change.paired_profiles import ProgramPlan
 from vkit.core.evidence import policy_identity
-from vkit.change.paired_profiles import ProgramPlan, identify_environment
 from vkit.runtime.paths import open_project
 
-
-def _json_bytes(value: object) -> bytes:
-    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
-
-
-def _sha(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
-
-
-def _git_output(root, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-c", "user.email=t@vkit", "-c", "user.name=t", *args],
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-        **NO_WINDOW,
-    )
-    return result.stdout.strip()
-
-
-def _tools(language: str):
-    if language == "python":
-        return None, Path(sys.executable).resolve()
-    if language == "rust":
-        raw = os.environ.get("VKIT_TEST_RUSTC")
-        if raw is None:
-            rustup = shutil.which("rustup")
-            if rustup is not None:
-                result = subprocess.run(
-                    [rustup, "which", "rustc"], capture_output=True, text=True,
-                    check=False, **NO_WINDOW,
-                )
-                if result.returncode == 0:
-                    raw = result.stdout.strip()
-            raw = raw or shutil.which("rustc")
-        if raw is None or not Path(raw).is_file():
-            pytest.skip("Rust compiler is unavailable; set VKIT_TEST_RUSTC to its executable")
-        return Path(raw).resolve(), None
-    compiler = os.environ.get("VKIT_TEST_TSC")
-    runtime = shutil.which("node")
-    if compiler is None or not Path(compiler).is_file() or runtime is None:
-        pytest.skip("native TypeScript compiler or Node is unavailable; set VKIT_TEST_TSC")
-    return Path(compiler).resolve(), Path(runtime).resolve()
-
-
-def _binding_source(language: str, delta: int) -> tuple[str, str]:
-    if language == "rust":
-        source = f"pub fn convert(value: u32) -> u32 {{ value + {delta} }}\n"
-        return "candidate.rs", source
-    if language == "typescript":
-        source = f"export function convert(value: number): number {{ return value + {delta}; }}\n"
-        return "candidate.ts", source
-    return "candidate.py", f"def convert(value):\n    return value + {delta}\n"
+__all__ = ["_git_output", "_json_bytes", "_repository"]
 
 
 def test_runner_identity_covers_policy_source_map_and_each_added_module(
@@ -101,106 +47,6 @@ def test_runner_identity_covers_policy_source_map_and_each_added_module(
         second = json.loads(paired_module._runner_identity(plans))
         assert first["implementation"] == first_map
         assert first != second
-
-
-def _repository(
-    tmp_path, *, language: str, candidate_delta: int, outputs: dict[str, list[str]],
-    semantic_changes: dict[str, object] | None = None, candidate_source: str | None = None,
-    wrong_tool_pin: bool = False,
-):
-    root = tmp_path / "repo"
-    root.mkdir(parents=True)
-    git(root, "init", "-q")
-
-    compiler, runtime = _tools(language)
-    measured = identify_environment(language, compiler=compiler, runtime=runtime)
-    environment = json.loads(json.dumps(measured))
-    if wrong_tool_pin:
-        role = "runtime" if language == "python" else "compiler"
-        environment["tools"][role]["sha256"] = "0" * 64
-    semantic = {
-        "binding": {
-            "schema_version": 1,
-            "kind": "u32_function",
-            "language": language,
-            "source": {"rust": "candidate.rs", "python": "candidate.py",
-                       "typescript": "candidate.ts"}[language],
-            "symbol": "convert",
-        },
-        "codec": {"schema_version": 1, "kind": "u32_le"},
-        "observation": {"schema_version": 1, "kind": "u32_return"},
-        "environment": environment,
-    }
-    if semantic_changes:
-        semantic.update(semantic_changes)
-    raw_artifacts = {role: _json_bytes(value) for role, value in semantic.items()}
-    hashes = {role: _sha(raw) for role, raw in raw_artifacts.items()}
-    revision_raw = {
-        "schema_version": 1,
-        "requirement": {
-            "source": "requirements.md#conversion",
-            "statement": "The conversion may return any listed value for each input.",
-        },
-        "contract": {
-            "domain": {
-                "binding": "example::convert",
-                "inputs": ["0", "1"],
-                "observations": ["0", "1", "2", "3"],
-                "codec_sha256": hashes["codec"],
-                "observation_sha256": hashes["observation"],
-                "environment_sha256": hashes["environment"],
-            },
-            "admissible_inputs": ["0", "1"],
-            "allowed_outputs": [
-                {"input": token, "outputs": values}
-                for token, values in sorted(outputs.items())
-            ],
-        },
-        "artifacts": {
-            role: {
-                "path": f"verification/semantics/{role}.json",
-                "sha256": hashes[role],
-            }
-            for role in ("binding", "codec", "observation", "environment")
-        },
-    }
-    revision = IntentRevision.from_json(revision_raw)
-    for role, content in raw_artifacts.items():
-        path = root / f"verification/semantics/{role}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
-    revision_path = root / f"verification/change-intents/{revision.digest}.v1.json"
-    revision_path.parent.mkdir(parents=True, exist_ok=True)
-    revision_path.write_bytes(_json_bytes(revision.to_json()))
-    (root / "verification/change-intents/accepted.v1.json").write_bytes(
-        _json_bytes({"schema_version": 1, "accepted": [revision.digest]})
-    )
-    source_name, base_source = _binding_source(language, 0)
-    source = root / source_name
-    source.write_text(base_source, encoding="utf-8")
-    git(root, "add", ".")
-    git(root, "commit", "-qm", "accepted target")
-    target_oid = _git_output(root, "rev-parse", "HEAD")
-
-    _, generated_candidate = _binding_source(language, candidate_delta)
-    generated_candidate += {
-        "rust": "// candidate revision\n",
-        "python": "# candidate revision\n",
-        "typescript": "// candidate revision\n",
-    }[language]
-    source.write_text(candidate_source if candidate_source is not None else generated_candidate,
-                       encoding="utf-8")
-    git(root, "add", source_name)
-    git(root, "commit", "-qm", "candidate")
-    candidate_oid = _git_output(root, "rev-parse", "HEAD")
-    request = {
-        "schema_version": 1,
-        "base_oid": target_oid,
-        "candidate_oid": candidate_oid,
-        "intent_sha256": revision.digest,
-        "claim": {"kind": "finite_contract", "contract": revision.contract.to_json()},
-    }
-    return root, target_oid, request
 
 
 @pytest.mark.parametrize("language", ["rust", "python", "typescript"])
@@ -344,69 +190,10 @@ def _run_python_case(tmp_path, *, candidate_source=None, semantic_changes=None,
     )
 
 
-def test_paired_execution_retains_build_failure(tmp_path):
-    result = _run_python_case(tmp_path, candidate_source="def convert(value):\n    return (\n")
-
-    assert result.status == "infrastructure_failure"
-    assert result.report["builds"][-1]["state"] == "failed"
-    assert result.report["failures"][-1]["reason"] == "exit_code"
-    assert result.report["builds"][-1]["stderr"] is not None
-
-
-def test_paired_execution_retains_malformed_stdout(tmp_path):
-    result = _run_python_case(
-        tmp_path,
-        candidate_source="import sys\nsys.stdout.write('noise\\n')\ndef convert(value):\n    return value\n",
-    )
-
-    assert result.status == "infrastructure_failure"
-    assert result.report["failures"][-1]["reason"] == "malformed_output"
-    assert result.report["failures"][-1]["artifacts"][0]["path"].endswith("candidate-1-1.stdout")
-
-
-def test_paired_execution_rejects_wrong_semantic_and_source_pins(tmp_path):
-    semantic = {"observation": {"schema_version": True, "kind": "u32_return"}}
-    wrong_semantic = _run_python_case(tmp_path / "semantic", semantic_changes=semantic)
-    assert wrong_semantic.status == "unknown"
-    assert wrong_semantic.report["failures"][-1]["reason"] == "unsupported_declaration"
-
-    binding = {
-        "schema_version": 1, "kind": "u32_function", "language": "python",
-        "source": "missing.py", "symbol": "convert",
-    }
-    wrong_source = _run_python_case(
-        tmp_path / "source", semantic_changes={"binding": binding}
-    )
-    assert wrong_source.status == "unknown"
-    assert wrong_source.report["failures"][-1]["reason"] == "unsupported_program"
-
-
-def test_paired_execution_rejects_wrong_tool_pin(tmp_path):
-    result = _run_python_case(tmp_path, wrong_tool_pin=True)
-
-    assert result.status == "infrastructure_failure"
-    assert result.report["failures"][-1]["reason"] == "tool_pin_mismatch"
-
-
-def test_paired_execution_reports_timeout_and_cancellation_as_unknown(tmp_path):
-    infinite = "def convert(value):\n    while True:\n        pass\n"
-    timed_out = _run_python_case(
-        tmp_path / "timeout", candidate_source=infinite, timeout_seconds=0.25
-    )
-    assert timed_out.status == "unknown"
-    assert timed_out.report["failures"][-1]["reason"] == "timeout"
-
-    cancelled = _run_python_case(
-        tmp_path / "cancelled", candidate_source=infinite, should_cancel=lambda: True
-    )
-    assert cancelled.status == "unknown"
-    assert cancelled.report["failures"][-1]["reason"] == "cancelled"
-
-
-def test_paired_execution_marks_unstable_repetitions_unknown(tmp_path):
+def _unstable_source(tmp_path: Path) -> str:
     state_dir = tmp_path / "external-state"
     state_dir.mkdir()
-    source = (
+    return (
         "from pathlib import Path\n"
         f"state_dir = Path({str(state_dir)!r})\n"
         "state = state_dir / (Path(__file__).parents[1].name + '.txt')\n"
@@ -415,11 +202,83 @@ def test_paired_execution_marks_unstable_repetitions_unknown(tmp_path):
         "    state.write_text(str(count + 1))\n"
         "    return count % 2\n"
     )
-    result = _run_python_case(tmp_path, candidate_source=source)
 
-    assert result.status == "unknown"
-    assert result.report["failures"][-1]["reason"] == "unstable"
-    assert result.report["samples"][0]["stable"] is False
+
+_INFINITE_LOOP = "def convert(value):\n    while True:\n        pass\n"
+
+_FAILURE_MATRIX = [
+    pytest.param(
+        lambda _: {"candidate_source": "def convert(value):\n    return (\n"},
+        "infrastructure_failure",
+        "exit_code",
+        lambda r: r.report["builds"][-1]["state"] == "failed" and r.report["builds"][-1]["stderr"] is not None,
+        id="build_failure",
+    ),
+    pytest.param(
+        lambda _: {"candidate_source": "import sys\nsys.stdout.write('noise\\n')\ndef convert(value):\n    return value\n"},
+        "infrastructure_failure",
+        "malformed_output",
+        lambda r: r.report["failures"][-1]["artifacts"][0]["path"].endswith("candidate-1-1.stdout"),
+        id="malformed_stdout",
+    ),
+    pytest.param(
+        lambda _: {"semantic_changes": {"observation": {"schema_version": True, "kind": "u32_return"}}},
+        "unknown",
+        "unsupported_declaration",
+        None,
+        id="wrong_semantic_pin",
+    ),
+    pytest.param(
+        lambda _: {"semantic_changes": {"binding": {
+            "schema_version": 1, "kind": "u32_function", "language": "python",
+            "source": "missing.py", "symbol": "convert",
+        }}},
+        "unknown",
+        "unsupported_program",
+        None,
+        id="wrong_source_pin",
+    ),
+    pytest.param(
+        lambda _: {"wrong_tool_pin": True},
+        "infrastructure_failure",
+        "tool_pin_mismatch",
+        None,
+        id="wrong_tool_pin",
+    ),
+    pytest.param(
+        lambda _: {"candidate_source": _INFINITE_LOOP, "timeout_seconds": 0.25},
+        "unknown",
+        "timeout",
+        None,
+        id="timeout",
+    ),
+    pytest.param(
+        lambda tmp: {"candidate_source": _unstable_source(tmp)},
+        "unknown",
+        "unstable",
+        lambda r: r.report["samples"][0]["stable"] is False,
+        id="unstable_repetitions",
+    ),
+    pytest.param(
+        lambda _: {"candidate_source": _INFINITE_LOOP, "should_cancel": lambda: True},
+        "unknown",
+        "cancelled",
+        lambda r: r.report["resource_usage"]["process_invocations"] == 0 and r.report["builds"][0]["state"] == "not_run",
+        id="cancellation_before_launch",
+    ),
+]
+
+
+@pytest.mark.parametrize("make_kwargs,expected_status,expected_reason,extra_check", _FAILURE_MATRIX)
+def test_paired_execution_failure_matrix(
+    tmp_path, make_kwargs, expected_status, expected_reason, extra_check
+):
+    result = _run_python_case(tmp_path, **make_kwargs(tmp_path))
+
+    assert result.status == expected_status
+    assert result.report["failures"][-1]["reason"] == expected_reason
+    if extra_check is not None:
+        assert extra_check(result)
 
 
 def test_paired_execution_process_budget_counts_builds_and_refuses_more(tmp_path, monkeypatch):
@@ -496,58 +355,16 @@ def test_paired_python_reads_input_before_candidate_import(tmp_path):
     assert [run["candidate"]["value"] for run in sample["runs"]] == [1, 1]
 
 
-def test_paired_execution_cancellation_stops_before_launching_processes(tmp_path):
-    result = _run_python_case(tmp_path, should_cancel=lambda: True)
-
-    assert result.status == "unknown"
-    assert result.report["resource_usage"]["process_invocations"] == 0
-    assert result.report["builds"][0]["state"] == "not_run"
-    assert result.report["failures"][-1]["reason"] == "cancelled"
-
-
 def test_paired_execution_shrinking_stops_at_globally_minimal_violation(tmp_path):
+    tokens = tuple(str(i) for i in range(6))
     root, target_oid, request = _repository(
         tmp_path,
         language="python",
         candidate_delta=2,
-        outputs={"0": ["0"], "1": ["1"]},
+        inputs=tokens,
+        observations=tuple(str(i) for i in range(8)),
+        outputs={t: [t] for t in tokens},
     )
-    # Expand admissible inputs to 0..5 where every input violates, select only "5",
-    # and cap shrink trials at 2 (less than 5 smaller candidates).
-    intent_path = root / f"verification/change-intents/{request['intent_sha256']}.v1.json"
-    intent_data = json.loads(intent_path.read_text(encoding="utf-8"))
-    tokens = [str(i) for i in range(6)]
-    observations = [str(i) for i in range(8)]
-    intent_data["contract"]["domain"]["inputs"] = tokens
-    intent_data["contract"]["domain"]["observations"] = observations
-    intent_data["contract"]["admissible_inputs"] = tokens
-    intent_data["contract"]["allowed_outputs"] = [{"input": t, "outputs": [t]} for t in tokens]
-    revision = IntentRevision.from_json({
-        "schema_version": intent_data["schema_version"],
-        "requirement": intent_data["requirement"],
-        "contract": intent_data["contract"],
-        "artifacts": intent_data["artifacts"],
-    })
-    new_intent_path = root / f"verification/change-intents/{revision.digest}.v1.json"
-    new_intent_path.write_bytes(_json_bytes(revision.to_json()))
-    (root / "verification/change-intents/accepted.v1.json").write_bytes(
-        _json_bytes({"schema_version": 1, "accepted": [revision.digest]})
-    )
-    git(root, "add", "verification/change-intents")
-    git(root, "commit", "-qm", "expand domain")
-    target_oid = _git_output(root, "rev-parse", "HEAD")
-
-    (root / "candidate.py").write_text("def convert(value):\n    return value + 2\n", encoding="utf-8")
-    git(root, "add", "candidate.py")
-    git(root, "commit", "-qm", "candidate violating all")
-    candidate_oid = _git_output(root, "rev-parse", "HEAD")
-    request = {
-        "schema_version": 1,
-        "base_oid": target_oid,
-        "candidate_oid": candidate_oid,
-        "intent_sha256": revision.digest,
-        "claim": {"kind": "finite_contract", "contract": revision.contract.to_json()},
-    }
 
     result = run_paired_execution(
         open_project(root),
@@ -570,50 +387,19 @@ def test_paired_execution_shrinking_stops_at_globally_minimal_violation(tmp_path
 
 
 def test_paired_execution_skips_shrinking_after_selected_failure(tmp_path):
+    tokens = ("0", "1", "2")
     root, target_oid, request = _repository(
         tmp_path,
         language="python",
         candidate_delta=2,
-        outputs={"0": ["0"], "1": ["1"]},
+        inputs=tokens,
+        observations=("0", "1", "2", "3", "4"),
+        outputs={t: [t] for t in tokens},
+        candidate_source=(
+            "import sys\ndef convert(value):\n"
+            "    if value == 2:\n        sys.exit(2)\n    return value + 2\n"
+        ),
     )
-    intent_path = root / f"verification/change-intents/{request['intent_sha256']}.v1.json"
-    intent_data = json.loads(intent_path.read_text(encoding="utf-8"))
-    tokens = ["0", "1", "2"]
-    observations = ["0", "1", "2", "3", "4"]
-    intent_data["contract"]["domain"]["inputs"] = tokens
-    intent_data["contract"]["domain"]["observations"] = observations
-    intent_data["contract"]["admissible_inputs"] = tokens
-    intent_data["contract"]["allowed_outputs"] = [{"input": t, "outputs": [t]} for t in tokens]
-    revision = IntentRevision.from_json({
-        "schema_version": intent_data["schema_version"],
-        "requirement": intent_data["requirement"],
-        "contract": intent_data["contract"],
-        "artifacts": intent_data["artifacts"],
-    })
-    (root / f"verification/change-intents/{revision.digest}.v1.json").write_bytes(
-        _json_bytes(revision.to_json())
-    )
-    (root / "verification/change-intents/accepted.v1.json").write_bytes(
-        _json_bytes({"schema_version": 1, "accepted": [revision.digest]})
-    )
-    git(root, "add", "verification/change-intents")
-    git(root, "commit", "-qm", "three-input domain")
-    target_oid = _git_output(root, "rev-parse", "HEAD")
-
-    (root / "candidate.py").write_text(
-        "import sys\ndef convert(value):\n    if value == 2:\n        sys.exit(2)\n    return value + 2\n",
-        encoding="utf-8",
-    )
-    git(root, "add", "candidate.py")
-    git(root, "commit", "-qm", "violate 1 and fail 2")
-    candidate_oid = _git_output(root, "rev-parse", "HEAD")
-    request = {
-        "schema_version": 1,
-        "base_oid": target_oid,
-        "candidate_oid": candidate_oid,
-        "intent_sha256": revision.digest,
-        "claim": {"kind": "finite_contract", "contract": revision.contract.to_json()},
-    }
 
     result = run_paired_execution(
         open_project(root),

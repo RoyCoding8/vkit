@@ -9,6 +9,7 @@ from vkit.change.paired_profiles import U32Binding
 from vkit.rust.rust_source import (
     RustSourceProfile,
     UnsupportedRustSource,
+    _admit_rust_source,
     admit_rust_source,
 )
 
@@ -18,7 +19,7 @@ def _binding(symbol: str = "convert") -> U32Binding:
 
 
 def _admit(source: str, symbol: str = "convert") -> RustSourceProfile:
-    return admit_rust_source(source.encode("utf-8"), _binding(symbol))
+    return _admit_rust_source(source.encode("utf-8"), _binding(symbol))
 
 
 @pytest.mark.parametrize(
@@ -177,12 +178,10 @@ def test_parser_process_faults_never_admit_source(monkeypatch, child, reason):
     monkeypatch.setattr(rust_source, "_PARSER_CHILD", child)
     monkeypatch.setattr(rust_source, "_PARSER_TIMEOUT_SECONDS", 1)
     with pytest.raises(UnsupportedRustSource, match=reason):
-        _admit("pub fn convert(value: u32) -> u32 { value }")
+        admit_rust_source(b"pub fn convert(value: u32) -> u32 { value }", _binding())
 
 
 def test_oversized_digit_integer_literal_raises_unsupported_not_value_error():
-    from vkit.rust.rust_source import _admit_rust_source
-
     huge = ("pub fn convert(value: u32) -> u32 { " + "1" + "0" * 5000 + " }").encode("utf-8")
     with pytest.raises(UnsupportedRustSource, match="u32 literals"):
         _admit_rust_source(huge, _binding())
@@ -191,8 +190,6 @@ def test_oversized_digit_integer_literal_raises_unsupported_not_value_error():
 
 
 def test_empty_block_comment_is_admitted_while_doc_comments_are_rejected():
-    from vkit.rust.rust_source import _admit_rust_source
-
     profile = _admit_rust_source(b"/**/ pub fn convert(value: u32) -> u32 { value }", _binding())
     assert profile.source_sha256
     for comment in ("/** doc */", "/*! inner */", "/// doc\n", "//! inner\n"):
@@ -205,7 +202,6 @@ def test_empty_block_comment_is_admitted_while_doc_comments_are_rejected():
 
 def test_property_u32_decimal_literal_admission():
     from hypothesis import given, settings, strategies as st
-    from vkit.rust.rust_source import _admit_rust_source
 
     binding = _binding()
 

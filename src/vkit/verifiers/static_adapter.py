@@ -57,7 +57,9 @@ def read(raw: bytes, root_uri: str = "") -> StaticReading | Blocked:
                 if root_uri and path.lower().startswith(root_uri.lower()):
                     path = path[len(root_uri):]
                 message = (result.get("message") or {}).get("text", "")
-                findings.append(Finding(str(result.get("ruleId", "?")), path.lstrip("/"), line, message))
+                rule_id = result.get("ruleId")
+                rule = str(rule_id) if rule_id is not None else "?"
+                findings.append(Finding(rule, path.lstrip("/"), line, message))
     except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
         return Blocked(BlockedReason.ARTIFACT_MALFORMED, f"not a SARIF log: {exc}")
     return StaticReading(tuple(findings))

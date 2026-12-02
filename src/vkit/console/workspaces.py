@@ -10,9 +10,9 @@ from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from vkit.runtime.paths import Project, ProjectError, open_project
 from vkit.console.settings import launcher_settings_path
 from vkit.core.store import STATE_DIR, now, read_json
+from vkit.runtime.paths import Project, ProjectError, open_project
 
 
 class WorkspaceError(ValueError):
@@ -89,9 +89,10 @@ def _repository_token(common_path: Path, *, create: bool) -> str:
 def _connect() -> sqlite3.Connection:
     path = registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, timeout=30)
+    connection = sqlite3.connect(path, timeout=5)
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout = 30000")
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.execute("PRAGMA busy_timeout = 5000")
     return connection
 
 

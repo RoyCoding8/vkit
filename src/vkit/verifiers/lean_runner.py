@@ -143,12 +143,12 @@ def main(argv: list[str]) -> int:
 
     for attempt, name in ((1, "build"), (2, "recheck")):
         build_dir = run_dir / f"olean-{attempt}"
-        build_dir.mkdir(parents=True, exist_ok=True)
+        olean = build_dir / Path(*args.module.split(".")).with_suffix(".olean")
+        olean.parent.mkdir(parents=True, exist_ok=True)
         step = _run([
-            args.lean, "-o", str(build_dir / f"{args.module}.olean"), "--json", source.name,
+            args.lean, "-o", str(olean), "--json", source.name,
         ], source.parent)
         step["name"] = f"{name}:{attempt}"
-        olean = build_dir / f"{args.module}.olean"
         step["olean"] = str(olean)
         step["olean_digest"] = (
             hashlib.sha256(olean.read_bytes()).hexdigest() if olean.is_file() else ""

@@ -1,22 +1,26 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
-import copy
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from helpers import git
-from tests.change.test_paired import _git_output, _json_bytes, _repository
+from tests.change._helpers import (
+    build_paired_repo as _repository,
+    git_commit as _commit,
+    json_bytes as _json_bytes,
+)
 from vkit.change import analysis as change_analysis_module
 from vkit.change.analysis import run_change_analysis
 from vkit.change.certification import IntentRevision, assess_differences
 from vkit.change.intent import _prepare_change_request
 from vkit.core.inputs import canonical_digest
-from vkit.runtime.paths import open_project
 from vkit.core.schemas import SchemaValidationError, validate
+from vkit.runtime.paths import open_project
 
 
 def _policy(intent_sha256: str, outputs: tuple[str, ...] = ("1",)) -> dict:
@@ -40,14 +44,13 @@ def _candidate_commit(
 ) -> str:
     git(root, "checkout", "--detach", base_oid)
     (root / "candidate.py").write_text(source, encoding="utf-8")
-    git(root, "add", "candidate.py")
+    paths = ["candidate.py"]
     if policy_bytes is not None and policy_path is not None:
         retained_policy = root / policy_path
         retained_policy.parent.mkdir(parents=True, exist_ok=True)
         retained_policy.write_bytes(policy_bytes)
-        git(root, "add", policy_path)
-    git(root, "commit", "-qm", "candidate for analysis")
-    return _git_output(root, "rev-parse", "HEAD")
+        paths.append(policy_path)
+    return _commit(root, "candidate for analysis", *paths)
 
 
 def _with_target_policy(
@@ -63,9 +66,7 @@ def _with_target_policy(
     path = root / "verification/change-intents/differences" / f"{request['intent_sha256']}.v1.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(_json_bytes(policy_raw))
-    git(root, "add", str(path.relative_to(root)))
-    git(root, "commit", "-qm", "target protects finite differences")
-    policy_target = _git_output(root, "rev-parse", "HEAD")
+    policy_target = _commit(root, "target protects finite differences", str(path.relative_to(root)))
     candidate = _candidate_commit(
         root, policy_target, candidate_source, policy_bytes=candidate_policy_bytes
     )
@@ -96,18 +97,16 @@ def _run(
         semantic_changes=semantic_changes,
     )
     if policy is not None:
-        policy_target, request = _with_target_policy(
+        target_oid, request = _with_target_policy(
             root,
             target_oid,
             request,
             _policy(request["intent_sha256"], policy),
             candidate_source=candidate_source,
         )
-        target_oid = policy_target
     else:
-        candidate = _candidate_commit(root, target_oid, candidate_source)
         request = dict(request)
-        request["candidate_oid"] = candidate
+        request["candidate_oid"] = _candidate_commit(root, target_oid, candidate_source)
     if claim_outputs is not None:
         request = json.loads(json.dumps(request))
         request["claim"]["contract"]["allowed_outputs"] = [
@@ -146,9 +145,10 @@ def _weaker_claim_repository(tmp_path):
     raw_path = root / "verification/change-intents" / f"{revision.digest}.v1.json"
     raw_path.write_bytes(_json_bytes(revision.to_json()))
     accepted_path.write_bytes(_json_bytes({"schema_version": 1, "accepted": [revision.digest]}))
-    git(root, "add", str(raw_path.relative_to(root)), str(accepted_path.relative_to(root)))
-    git(root, "commit", "-qm", "target narrows admissible intent inputs")
-    trusted_target = _git_output(root, "rev-parse", "HEAD")
+    trusted_target = _commit(
+        root, "target narrows admissible intent inputs",
+        str(raw_path.relative_to(root)), str(accepted_path.relative_to(root)),
+    )
     candidate = _candidate_commit(root, trusted_target, "def convert(value):\n    return value\n")
     request["base_oid"] = trusted_target
     request["candidate_oid"] = candidate
@@ -217,30 +217,65 @@ def test_weaker_claim_flags_do_not_hide_standing_intent_violation(tmp_path):
     assert result.assessment.findings[0].reason == "candidate violates standing target intent"
 
 
-def test_selected_subset_and_timeout_remain_unknown(tmp_path):
-    _, _, _, partial = _run(
-        tmp_path / "partial",
-        candidate_source="def convert(value):\n    return value\n",
-        input_tokens=("1",),
-        repetitions=1,
-    )
-    assert partial.assessment.status == "unknown"
-    assert partial.assessment.missing_inputs == ("0",)
-
-    _, _, _, timed_out = _run(
-        tmp_path / "timeout",
-        candidate_source=(
-            "import time\n"
-            "def convert(value):\n"
-            "    time.sleep(0.1)\n"
-            "    return value\n"
+_UNKNOWN_RUN_CASES = [
+    pytest.param(
+        {"candidate_source": "def convert(value):\n    return value\n", "input_tokens": ("1",), "repetitions": 1},
+        lambda r: r.assessment.missing_inputs == ("0",),
+        id="partial_subset",
+    ),
+    pytest.param(
+        {
+            "candidate_source": "import time\ndef convert(value):\n    time.sleep(0.1)\n    return value\n",
+            "input_tokens": ("0",),
+            "repetitions": 1,
+            "timeout_seconds": 0.001,
+        },
+        lambda r: r.paired_execution.status in {"unknown", "infrastructure_failure"},
+        id="timeout",
+    ),
+    pytest.param(
+        {
+            "candidate_source": (
+                "import os\ndef convert(value):\n    os.write(1, b'2\\n')\n"
+                "    raise RuntimeError('after direct stdout write')\n"
+            ),
+            "input_tokens": ("1",),
+            "repetitions": 1,
+        },
+        lambda r: r.paired_execution.status == "infrastructure_failure" and any(
+            f.input == "1" and f.kind == "unknown" and f.reason == "incomplete_output"
+            for f in r.assessment.findings
         ),
-        input_tokens=("0",),
-        repetitions=1,
-        timeout_seconds=0.001,
-    )
-    assert timed_out.paired_execution.status in {"unknown", "infrastructure_failure"}
-    assert timed_out.assessment.status == "unknown"
+        id="failed_stdout_alone",
+    ),
+    pytest.param(
+        {"candidate_source": "def convert(value):\n    return True\n", "input_tokens": ("0",), "repetitions": 1},
+        lambda r: r.paired_execution.status == "infrastructure_failure" and r.report["status"] == "unknown",
+        id="infrastructure_failure",
+    ),
+    pytest.param(
+        {
+            "candidate_source": "def convert(value):\n    return value\n",
+            "input_tokens": ("0",),
+            "repetitions": 1,
+            "semantic_changes": {"codec": {"schema_version": 1, "kind": "unsupported_codec"}},
+        },
+        lambda r: (
+            r.paired_execution.status == "unknown"
+            and r.paired_execution.binding is None
+            and r.report["status"] == "unknown"
+        ),
+        id="unsupported_semantic",
+    ),
+]
+
+
+@pytest.mark.parametrize("run_kwargs,extra_check", _UNKNOWN_RUN_CASES)
+def test_analysis_error_and_incomplete_statuses_remain_unknown(tmp_path, run_kwargs, extra_check):
+    _, _, _, result = _run(tmp_path, **run_kwargs)
+
+    assert result.assessment.status == "unknown"
+    assert extra_check(result)
 
 
 def test_default_selection_uses_accepted_intent_domain_and_explicit_extra_fails_early(tmp_path):
@@ -316,29 +351,6 @@ def test_failed_process_stdout_does_not_erase_earlier_known_violation(tmp_path):
     assert failed_output["stdout"] is not None
 
 
-def test_failed_process_stdout_alone_remains_unknown(tmp_path):
-    _, _, _, result = _run(
-        tmp_path,
-        candidate_source=(
-            "import os\n"
-            "def convert(value):\n"
-            "    os.write(1, b'2\\n')\n"
-            "    raise RuntimeError('after direct stdout write')\n"
-        ),
-        outputs={"0": ["0", "1"], "1": ["1", "2"]},
-        input_tokens=("1",),
-        repetitions=1,
-    )
-
-    assert result.paired_execution.status == "infrastructure_failure"
-    assert result.assessment.status == "unknown"
-    assert any(
-        finding.input == "1" and finding.kind == "unknown"
-        and finding.reason == "incomplete_output"
-        for finding in result.assessment.findings
-    )
-
-
 @pytest.mark.parametrize("drift", ["deleted", "newline"])
 def test_candidate_must_preserve_target_policy_bytes(tmp_path, drift):
     root, target_oid, request = _repository(
@@ -352,10 +364,7 @@ def test_candidate_must_preserve_target_policy_bytes(tmp_path, drift):
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = _json_bytes(target_policy)
     path.write_bytes(raw)
-    git(root, "add", str(path.relative_to(root)))
-    git(root, "commit", "-qm", "target policy")
-    target_oid = _git_output(root, "rev-parse", "HEAD")
-    candidate_source = "def convert(value):\n    return value\n"
+    target_oid = _commit(root, "target policy", str(path.relative_to(root)))
     git(root, "checkout", "--detach", target_oid)
     if drift == "deleted":
         path.unlink()
@@ -363,11 +372,9 @@ def test_candidate_must_preserve_target_policy_bytes(tmp_path, drift):
     else:
         path.write_bytes(raw + b"\n")
         git(root, "add", str(path.relative_to(root)))
-    (root / "candidate.py").write_text(candidate_source, encoding="utf-8")
-    git(root, "add", "candidate.py")
-    git(root, "commit", "-qm", "candidate drifts from target policy")
+    (root / "candidate.py").write_text("def convert(value):\n    return value\n", encoding="utf-8")
     request["base_oid"] = target_oid
-    request["candidate_oid"] = _git_output(root, "rev-parse", "HEAD")
+    request["candidate_oid"] = _commit(root, "candidate drifts from target policy", "candidate.py")
 
     with pytest.raises(ValueError, match="candidate difference policy differs"):
         run_change_analysis(
@@ -385,14 +392,13 @@ def test_candidate_cannot_add_policy_when_target_uses_default(tmp_path):
         outputs={"0": ["0", "1"], "1": ["1", "2"]},
     )
     added = _json_bytes(_policy(request["intent_sha256"]))
-    candidate = _candidate_commit(
+    request["candidate_oid"] = _candidate_commit(
         root,
         request["candidate_oid"],
         "def convert(value):\n    return 1\n",
         added,
         f"verification/change-intents/differences/{request['intent_sha256']}.v1.json",
     )
-    request["candidate_oid"] = candidate
 
     with pytest.raises(ValueError, match="candidate adds a difference policy"):
         run_change_analysis(
@@ -405,10 +411,7 @@ def test_candidate_cannot_add_policy_when_target_uses_default(tmp_path):
 def test_partial_selected_coverage_is_not_filled_by_shrink_sample(tmp_path):
     _, _, _, result = _run(
         tmp_path,
-        candidate_source=(
-            "def convert(value):\n"
-            "    return 3 if value == 1 else value\n"
-        ),
+        candidate_source="def convert(value):\n    return 3 if value == 1 else value\n",
         outputs={"0": ["0"], "1": ["1", "2"]},
         input_tokens=("1",),
         repetitions=2,
@@ -423,35 +426,6 @@ def test_partial_selected_coverage_is_not_filled_by_shrink_sample(tmp_path):
     assert result.assessment.missing_inputs == ("0",)
 
 
-def test_infrastructure_failure_blocks_conformance(tmp_path):
-    _, _, _, result = _run(
-        tmp_path,
-        candidate_source="def convert(value):\n    return True\n",
-        outputs={"0": ["0", "1"], "1": ["1", "2"]},
-        input_tokens=("0",),
-        repetitions=1,
-    )
-
-    assert result.paired_execution.status == "infrastructure_failure"
-    assert result.assessment.status == "unknown"
-    assert result.report["status"] == "unknown"
-
-
-def test_unsupported_semantic_declaration_returns_unknown_analysis(tmp_path):
-    _, _, _, result = _run(
-        tmp_path,
-        candidate_source="def convert(value):\n    return value\n",
-        input_tokens=("0",),
-        repetitions=1,
-        semantic_changes={"codec": {"schema_version": 1, "kind": "unsupported_codec"}},
-    )
-
-    assert result.paired_execution.status == "unknown"
-    assert result.paired_execution.binding is None
-    assert result.assessment.status == "unknown"
-    assert result.report["status"] == "unknown"
-
-
 def test_analysis_schema_binds_status_and_policy_path(tmp_path):
     _, _, _, result = _run(
         tmp_path,
@@ -463,19 +437,19 @@ def test_analysis_schema_binds_status_and_policy_path(tmp_path):
     mismatched_status = copy.deepcopy(result.report)
     mismatched_status["assessment"]["status"] = "unknown"
     with pytest.raises(SchemaValidationError):
-        validate("change analysis report", change_analysis_module._ANALYSIS_SCHEMA,
-                 mismatched_status)
+        validate("change analysis report", change_analysis_module._ANALYSIS_SCHEMA, mismatched_status)
 
     escaped_policy_path = copy.deepcopy(result.report)
     escaped_policy_path["policy"]["path"] = "../../outside.json"
     with pytest.raises(SchemaValidationError):
-        validate("change analysis report", change_analysis_module._ANALYSIS_SCHEMA,
-                 escaped_policy_path)
+        validate("change analysis report", change_analysis_module._ANALYSIS_SCHEMA, escaped_policy_path)
 
 
-def test_report_import_ignores_claim_flags_and_checks_stdout_input_and_binding(tmp_path):
+@pytest.fixture(scope="module")
+def guarded_analysis_fixture(tmp_path_factory):
+    base_dir = tmp_path_factory.mktemp("guarded_analysis")
     root, target_oid, request, result = _run(
-        tmp_path,
+        base_dir,
         candidate_source="def convert(value):\n    return 1 if value == 0 else value\n",
         policy=["1"],
         input_tokens=("0", "1"),
@@ -483,13 +457,18 @@ def test_report_import_ignores_claim_flags_and_checks_stdout_input_and_binding(t
     bound, target, _ = _prepare_change_request(
         open_project(root), request, trusted_target_oid=target_oid
     )
-    report_path = tmp_path / "analysis" / "paired-report.json"
-    report = json.loads(report_path.read_bytes())
+    analysis_dir = base_dir / "analysis"
+    raw_report = (analysis_dir / "paired-report.json").read_bytes()
+    return analysis_dir, raw_report, bound, target, result
+
+
+def test_report_import_ignores_forged_claim_flags(guarded_analysis_fixture):
+    analysis_dir, raw_report, bound, target, result = guarded_analysis_fixture
+    report = json.loads(raw_report)
     report["samples"][0]["candidate_within_contract"] = False
-    forged_flags = _json_bytes(report)
     observations = change_analysis_module._report_observations(
-        tmp_path / "analysis",
-        forged_flags,
+        analysis_dir,
+        _json_bytes(report),
         bound=bound,
         target=target,
         expected_binding=result.paired_execution.binding,
@@ -500,105 +479,79 @@ def test_report_import_ignores_claim_flags_and_checks_stdout_input_and_binding(t
         bound.intent, result.policy, observations, repetitions=2
     ).status == "observed_conformance"
 
-    swapped_identity = json.loads(report_path.read_bytes())
-    swapped_identity["identities"]["runner"] = swapped_identity["identities"]["runtime"]
-    with pytest.raises(ValueError, match="runner identity differs"):
-        change_analysis_module._report_observations(
-            tmp_path / "analysis",
-            _json_bytes(swapped_identity),
-            bound=bound,
-            target=target,
-            expected_binding=result.paired_execution.binding,
-            expected_selected=("0", "1"),
-            repetitions=2,
-        )
 
-    wrong_binding = SimpleNamespace(to_json=lambda: {"forged": True})
-    with pytest.raises((ValueError, SchemaValidationError)):
-        change_analysis_module._report_observations(
-            tmp_path / "analysis",
-            report_path.read_bytes(),
-            bound=bound,
-            target=target,
-            expected_binding=wrong_binding,
-            expected_selected=("0", "1"),
-            repetitions=2,
-        )
+def _mutate_wrong_live_binding(report, result):
+    valid_wrong = result.paired_execution.binding.to_json()
+    valid_wrong["runner_identity_sha256"] = "0" * 64
+    valid_wrong["binding_sha256"] = canonical_digest(
+        {k: v for k, v in valid_wrong.items() if k != "binding_sha256"}
+    )
+    report["binding"] = valid_wrong
 
-    sample = report["samples"][0]
-    sample["runs"][0]["base"]["value"] = 99
-    forged_output = _json_bytes(report)
-    with pytest.raises(ValueError, match="differs from retained stdout"):
-        change_analysis_module._report_observations(
-            tmp_path / "analysis",
-            forged_output,
-            bound=bound,
-            target=target,
-            expected_binding=result.paired_execution.binding,
-            expected_selected=("0", "1"),
-            repetitions=2,
-        )
 
-    sample["runs"][0]["base"]["value"] = 0
-    forged_input = _json_bytes(report)
-    input_path = tmp_path / "analysis" / "inputs" / "0.u32le"
-    original_input = input_path.read_bytes()
-    input_path.write_bytes((1).to_bytes(4, "little"))
-    with pytest.raises(ValueError, match="retained artifacts changed"):
-        change_analysis_module._report_observations(
-            tmp_path / "analysis",
-            forged_input,
-            bound=bound,
-            target=target,
-            expected_binding=result.paired_execution.binding,
-            expected_selected=("0", "1"),
-            repetitions=2,
-        )
-    input_path.write_bytes(original_input)
-
-    valid_wrong_binding = result.paired_execution.binding.to_json()
-    valid_wrong_binding["runner_identity_sha256"] = "0" * 64
-    valid_wrong_binding["binding_sha256"] = canonical_digest({
-        key: value for key, value in valid_wrong_binding.items()
-        if key != "binding_sha256"
-    })
-    report["binding"] = valid_wrong_binding
-    with pytest.raises(ValueError, match="live execution binding"):
-        change_analysis_module._report_observations(
-            tmp_path / "analysis",
-            _json_bytes(report),
-            bound=bound,
-            target=target,
-            expected_binding=result.paired_execution.binding,
-            expected_selected=("0", "1"),
-            repetitions=2,
-        )
-
-    report["source"]["candidate_oid"] = "0" * 40
-    with pytest.raises(ValueError, match="source identities"):
-        change_analysis_module._report_observations(
-            tmp_path / "analysis",
-            _json_bytes(report),
-            bound=bound,
-            target=target,
-            expected_binding=result.paired_execution.binding,
-            expected_selected=("0", "1"),
-            repetitions=2,
-        )
-    extra_sample = json.loads(report_path.read_bytes())
-    extra = copy.deepcopy(extra_sample["samples"][0])
+def _mutate_duplicate_sample(report, _result):
+    extra = copy.deepcopy(report["samples"][0])
     extra["purpose"] = "shrink"
-    extra_sample["samples"].append(extra)
-    with pytest.raises(ValueError, match="repeats input"):
-        change_analysis_module._report_observations(
-            tmp_path / "analysis",
-            _json_bytes(extra_sample),
-            bound=bound,
-            target=target,
-            expected_binding=result.paired_execution.binding,
-            expected_selected=("0", "1"),
-            repetitions=2,
-        )
+    report["samples"].append(extra)
+
+
+_REPORT_TAMPER_CASES = [
+    pytest.param(
+        lambda rep, _: rep["identities"].__setitem__("runner", rep["identities"]["runtime"]),
+        None, False, ValueError, "runner identity differs", id="swapped_runner_identity",
+    ),
+    pytest.param(
+        None, SimpleNamespace(to_json=lambda: {"forged": True}), False,
+        (ValueError, SchemaValidationError), None, id="wrong_expected_binding",
+    ),
+    pytest.param(
+        lambda rep, _: rep["samples"][0]["runs"][0]["base"].__setitem__("value", 99),
+        None, False, ValueError, "differs from retained stdout", id="forged_stdout_value",
+    ),
+    pytest.param(
+        None, None, True, ValueError, "retained artifacts changed", id="tampered_input_artifact",
+    ),
+    pytest.param(
+        _mutate_wrong_live_binding, None, False, ValueError, "live execution binding",
+        id="mismatched_live_binding",
+    ),
+    pytest.param(
+        lambda rep, _: rep["source"].__setitem__("candidate_oid", "0" * 40),
+        None, False, ValueError, "source identities", id="mismatched_source_oid",
+    ),
+    pytest.param(
+        _mutate_duplicate_sample, None, False, ValueError, "repeats input",
+        id="duplicate_input_sample",
+    ),
+]
+
+
+@pytest.mark.parametrize("mutate,override_binding,tamper_input,exc_type,match", _REPORT_TAMPER_CASES)
+def test_report_import_rejects_tampering(
+    guarded_analysis_fixture, mutate, override_binding, tamper_input, exc_type, match
+):
+    analysis_dir, raw_report, bound, target, result = guarded_analysis_fixture
+    report = json.loads(raw_report)
+    if mutate is not None:
+        mutate(report, result)
+    input_path = analysis_dir / "inputs" / "0.u32le"
+    original_input = input_path.read_bytes() if tamper_input else None
+    try:
+        if tamper_input:
+            input_path.write_bytes((1).to_bytes(4, "little"))
+        with pytest.raises(exc_type, match=match):
+            change_analysis_module._report_observations(
+                analysis_dir,
+                _json_bytes(report),
+                bound=bound,
+                target=target,
+                expected_binding=override_binding or result.paired_execution.binding,
+                expected_selected=("0", "1"),
+                repetitions=2,
+            )
+    finally:
+        if original_input is not None:
+            input_path.write_bytes(original_input)
 
 
 def test_public_analysis_rejects_stale_retained_report(tmp_path, monkeypatch):
@@ -608,23 +561,18 @@ def test_public_analysis_rejects_stale_retained_report(tmp_path, monkeypatch):
         execution = original(*args, **kwargs)
         path = Path(kwargs["output_dir"]) / "paired-report.json"
         report = json.loads(path.read_bytes())
-        extra = copy.deepcopy(report["samples"][0])
-        extra["purpose"] = "shrink"
-        report["samples"].append(extra)
+        _mutate_duplicate_sample(report, None)
         path.write_bytes(_json_bytes(report))
         return execution
 
-    monkeypatch.setattr(
-        change_analysis_module, "_run_prepared_paired_execution", stale_report
-    )
+    monkeypatch.setattr(change_analysis_module, "_run_prepared_paired_execution", stale_report)
     root, target_oid, request = _repository(
-        tmp_path,
-        language="python",
-        candidate_delta=0,
+        tmp_path, language="python", candidate_delta=0,
         outputs={"0": ["0", "1"], "1": ["1", "2"]},
     )
-    candidate = _candidate_commit(root, request["candidate_oid"], "def convert(value):\n    return value\n")
-    request["candidate_oid"] = candidate
+    request["candidate_oid"] = _candidate_commit(
+        root, request["candidate_oid"], "def convert(value):\n    return value\n"
+    )
 
     with pytest.raises(ValueError, match="differs from its live result"):
         run_change_analysis(
@@ -637,9 +585,7 @@ def test_public_analysis_rejects_stale_retained_report(tmp_path, monkeypatch):
 @pytest.mark.parametrize("artifact", ["paired-report.json", "change-analysis.json"])
 def test_candidate_cannot_precreate_analysis_reports(tmp_path, artifact):
     root, target_oid, request = _repository(
-        tmp_path,
-        language="python",
-        candidate_delta=0,
+        tmp_path, language="python", candidate_delta=0,
         outputs={"0": ["0", "1"], "1": ["1", "2"]},
     )
     candidate_source = (
@@ -649,9 +595,7 @@ def test_candidate_cannot_precreate_analysis_reports(tmp_path, artifact):
         "def convert(value):\n"
         "    return value\n"
     )
-    request["candidate_oid"] = _candidate_commit(
-        root, request["candidate_oid"], candidate_source
-    )
+    request["candidate_oid"] = _candidate_commit(root, request["candidate_oid"], candidate_source)
 
     with pytest.raises(FileExistsError):
         run_change_analysis(

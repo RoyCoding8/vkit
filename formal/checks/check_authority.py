@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,7 +10,25 @@ import sys
 import tempfile
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
+try:
+    from formal.checks._tlc_env import (
+        ROOT,
+        expected_tlc_sha256,
+        hidden_window,
+        resolve_java,
+        resolve_tlc_jar,
+        tlc_version,
+    )
+except ImportError:
+    from _tlc_env import (  # type: ignore[no-redef]
+        ROOT,
+        expected_tlc_sha256,
+        hidden_window,
+        resolve_java,
+        resolve_tlc_jar,
+        tlc_version,
+    )
+
 AUTHORITY_CONFIGS = {
     "good": ("Authority.cfg", None),
     "bad_claim": ("Authority.bad-claim.cfg", "ClaimPinned"),
@@ -35,6 +52,12 @@ AUTHORITY_PROPERTIES = [
     "ReuseRejectedBound",
 ]
 DIFFERENCE_CONFIGS = {
+    "bounded": ("Differences.cfg", None),
+    "invalid_shrink": ("Differences.invalid-shrink.cfg", None),
+    "violation_missing": ("Differences.violation-missing.cfg", None),
+    "guard_overlap": ("Differences.guard-overlap.cfg", None),
+    "repair": ("Differences.repair.cfg", None),
+    "empty": ("Differences.empty.cfg", None),
     "reach_empty_done": ("Differences.reach-empty-done.cfg", "NoCompletedState"),
     "reach_conformance": ("Differences.reach-conformance.cfg", "NoConformance"),
     "mutant_shrink_coverage": ("Differences.mutant-shrink-coverage.cfg", "SelectedCoverage"),
@@ -146,30 +169,24 @@ SUITES = {
 }
 
 
-def _environment(output: Path) -> dict[str, str]:
+def _environment(output: Path) -> tuple[dict[str, str], Path, Path]:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
         [str(ROOT / "src"), *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))]
     )
     env["VKIT_CONFIG"] = str(output / "settings.json")
-    java_home = Path(env.get("JAVA_HOME", ""))
-    java_bin = java_home / "bin"
-    if (java_bin / ("java.exe" if os.name == "nt" else "java")).is_file():
-        env["PATH"] = str(java_bin) + os.pathsep + env.get("PATH", "")
-    if shutil.which("java", path=env.get("PATH")) is None:
-        raise RuntimeError("the VKit TLC runner needs Java on PATH or under JAVA_HOME")
-    return env
+    env.setdefault("VKIT_ALLOW_YES", "1")
+    java = resolve_java(env=env)
+    env["PATH"] = str(java.parent) + os.pathsep + env.get("PATH", "")
+    jar = resolve_tlc_jar(env=env)
+    env["VKIT_TLA2TOOLS_JAR"] = str(jar)
+    return env, java, jar
 
 
 def _run(argv: list[str], cwd: Path, env: dict[str, str], allowed: set[int]) -> dict[str, Any]:
-    options: dict[str, Any] = {}
-    if os.name == "nt":
-        from vkit.runtime.nowindow import hidden_window
-
-        options = hidden_window()
     done = subprocess.run(
         argv, cwd=cwd, env=env, capture_output=True, text=True,
-        timeout=240, check=False, **options,
+        timeout=240, check=False, **hidden_window(),
     )
     if done.returncode not in allowed:
         raise RuntimeError(
@@ -187,7 +204,7 @@ def _run(argv: list[str], cwd: Path, env: dict[str, str], allowed: set[int]) -> 
 
 
 def _project(case_dir: Path, config_name: str, env: dict[str, str],
-             suite: dict[str, Any]) -> Path:
+             suite: dict[str, Any], toolchain: dict[str, str]) -> Path:
     project = case_dir / "project"
     cert_dir = project / "formal" / "models" / "certification"
     cert_dir.mkdir(parents=True)
@@ -209,6 +226,7 @@ def _project(case_dir: Path, config_name: str, env: dict[str, str],
         model={"module": suite["module"], "path": model_path},
         config=config_path,
         properties=suite["properties"],
+        toolchain=dict(toolchain),
         bounds=suite.get("model_bounds", {
             "Fault": 1, "ComponentId": 1, "TargetPolicy": 1,
             "CandidatePolicy": 1, "TargetPackage": 1, "CandidatePackage": 1,
@@ -222,18 +240,18 @@ def _project(case_dir: Path, config_name: str, env: dict[str, str],
     )
     git = ["git", "-c", f"user.name=VKit {suite['module']} Model",
            "-c", f"user.email={suite['check_id']}@vkit.invalid"]
-    subprocess.run(["git", "init", "-q"], cwd=project, env=env, check=True)
-    subprocess.run(git + ["add", "."], cwd=project, env=env, check=True)
+    subprocess.run(["git", "init", "-q"], cwd=project, env=env, check=True, **hidden_window())
+    subprocess.run(git + ["add", "."], cwd=project, env=env, check=True, **hidden_window())
     subprocess.run(git + ["commit", "-qm", "bounded model fixture"],
-                   cwd=project, env=env, check=True)
+                   cwd=project, env=env, check=True, **hidden_window())
     return project
 
 
 def _run_case(output: Path, name: str, config_name: str,
               expected_invariant: str | None, env: dict[str, str],
-              suite: dict[str, Any]) -> dict[str, Any]:
+              suite: dict[str, Any], toolchain: dict[str, str]) -> dict[str, Any]:
     case_dir = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=output))
-    project = _project(case_dir, config_name, env, suite)
+    project = _project(case_dir, config_name, env, suite, toolchain)
     cli = [sys.executable, "-m", "vkit.cli"]
     _run(cli + ["accept", "--yes", "--project", str(project), "--json"],
          project, env, {0})
@@ -290,33 +308,24 @@ def main() -> int:
     suite = SUITES[args.suite]
     output = (args.output or ROOT / "tmp" / suite["default_output"]).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    env = _environment(output)
-    sys.path.insert(0, str(ROOT / "src"))
+    env, java, jar = _environment(output)
     import vkit
 
     if Path(vkit.__file__).resolve().parent != (ROOT / "src/vkit").resolve():
         raise RuntimeError(f"model qualification imported the wrong VKit: {vkit.__file__}")
-    if not env.get("VKIT_TLA2TOOLS_JAR"):
-        raise RuntimeError("VKIT_TLA2TOOLS_JAR must name the jar pinned by examples/formal-ci/tla2tools.sha256")
-    observed = hashlib.sha256(Path(env["VKIT_TLA2TOOLS_JAR"]).read_bytes()).hexdigest()
-    expected = (ROOT / "examples/formal-ci/tla2tools.sha256").read_text(encoding="ascii").strip()
-    manifest = json.loads((ROOT / "verification/manifest.json").read_text(encoding="utf-8"))
-    lifecycle = next(item for item in manifest["checks"] if item["id"] == "lifecycle-model")
-    toolchain = lifecycle["toolchain"]
-    if toolchain["jar_sha256"] != expected:
-        raise RuntimeError("lifecycle check and repository TLC checksum pins disagree")
-    if observed != expected:
-        raise RuntimeError(f"TLC jar digest mismatch: expected {expected}, observed {observed}")
+    observed = expected_tlc_sha256()
+    version = tlc_version(java, jar)
+    toolchain = {"tool": "tlc", "version": version, "jar_sha256": observed}
 
     results = []
     for name, (config_name, invariant) in suite["configs"].items():
-        results.append(_run_case(output, name, config_name, invariant, env, suite))
+        results.append(_run_case(output, name, config_name, invariant, env, suite, toolchain))
     report = {
         "schema_version": 1,
         "suite": args.suite,
         "scope": suite["scope"],
         "model": str(suite["model"]),
-        "toolchain": {"version": toolchain["version"], "jar_sha256": observed},
+        "toolchain": {"version": version, "jar_sha256": observed},
         "attempts": suite["attempts"],
         "bounds": suite["bounds"],
         "assumptions": suite["assumptions"],

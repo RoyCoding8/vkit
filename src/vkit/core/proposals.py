@@ -166,7 +166,7 @@ def apply(project: Project, store: Store, proposal: Proposal) -> list[str]:
     document = manifest = None
     if body["checks"] or "formal" in body:
         document, manifest = _resulting_manifest(project, body)
-    approvals = {}
+    approvals: dict[str, dict[str, Any]] = {}
     if "formal" in body:
         from vkit.formal import ledger, verus
 
@@ -183,12 +183,6 @@ def apply(project: Project, store: Store, proposal: Proposal) -> list[str]:
                 }
         except (ValueError, RuntimeError) as exc:
             raise ProposalError(str(exc)) from exc
-    if body["checks"]:
-        from vkit.core.evidence import backend_identity
-
-        approvals.update({manifest.digest(e["id"]): {"kind": "check_definition", "check_id": e["id"], "accepted_at": now(),
-                                                       "backend": backend_identity(manifest.require(e["id"])),
-                                                       "proposal": proposal.digest} for e in body["checks"]})
     if body["features"]:
         try:
             features = read_document(project.root)
@@ -203,6 +197,44 @@ def apply(project: Project, store: Store, proposal: Proposal) -> list[str]:
         assert document is not None
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    if body["checks"]:
+        from vkit.core.evidence import backend_identity
+        from vkit.core.state import evaluator, evaluator_digests
+        from vkit.verifiers.spec import ExternalCheck
+
+        for entry in body["checks"]:
+            check = manifest.require(entry["id"])
+            external = isinstance(getattr(check, "variant", None) or check, ExternalCheck)
+            files = evaluator_digests(check)
+            record: dict[str, Any] = {
+                "kind": "check_definition",
+                "check_id": entry["id"],
+                "accepted_at": now(),
+                "backend": backend_identity(check),
+                "proposal": proposal.digest,
+            }
+            if external or files:
+                if files:
+                    store.retain_evaluator(entry["id"], evaluator(check))
+                record["oracle"] = {
+                    "files": files,
+                    "digest": canonical_digest(files),
+                    "external": external,
+                }
+            approvals[manifest.digest(entry["id"])] = record
+    if "formal" in body:
+        from vkit.core.state import approved_inventory
+
+        base_inv = approved_inventory(store.approved())
+        formal_req = {c.id: c.digest for c in manifest.components.values() if c.required}
+        if base_inv is not None or formal_req:
+            approvals["__inventory__"] = {
+                "kind": "obligation_inventory",
+                "checks": dict((base_inv or {}).get("checks", {})),
+                "formal_required": formal_req,
+                "accepted_at": now(),
+                "proposal": proposal.digest,
+            }
     if approvals:
         store.approve(approvals)
     if body["features"]:

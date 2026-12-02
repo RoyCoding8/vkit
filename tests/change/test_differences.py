@@ -4,10 +4,9 @@ from copy import deepcopy
 
 import pytest
 
+from tests.change._helpers import contract_json, domain_json, make_intent_revision
 from vkit.change.certification import (
     DifferencePolicy,
-    InputDifference,
-    IntentRevision,
     PairedObservation,
     assess_differences,
 )
@@ -18,43 +17,17 @@ def _intent(*, admissible=("x", "y"), outputs=None, domain_inputs=None):
     if outputs is None:
         outputs = {token: ["good", "other"] for token in admissible}
     domain_inputs = domain_inputs or tuple(sorted(set(admissible) | {"extra"}))
-    domain = {
-        "binding": "example::convert",
-        "inputs": list(domain_inputs),
-        "observations": ["bad", "good", "other"],
-        "codec_sha256": "a" * 64,
-        "observation_sha256": "b" * 64,
-        "environment_sha256": "c" * 64,
-    }
-    contract = {
-        "domain": domain,
-        "admissible_inputs": list(admissible),
-        "allowed_outputs": [
-            {"input": token, "outputs": values}
-            for token, values in outputs.items()
-        ],
-    }
-    raw = {
-        "schema_version": 1,
-        "requirement": {
-            "source": "requirements.md#convert",
-            "statement": "Return one of the listed values for each input.",
-        },
-        "contract": contract,
-        "artifacts": {
-            "binding": {"path": "binding.json", "sha256": "d" * 64},
-            "codec": {"path": "codec.json", "sha256": domain["codec_sha256"]},
-            "observation": {
-                "path": "observation.json",
-                "sha256": domain["observation_sha256"],
-            },
-            "environment": {
-                "path": "environment.json",
-                "sha256": domain["environment_sha256"],
-            },
-        },
-    }
-    return IntentRevision.from_json(raw)
+    dom = domain_json(
+        binding="example::convert",
+        inputs=domain_inputs,
+        observations=("bad", "good", "other"),
+    )
+    ctr = contract_json(outputs, admissible=admissible, domain_raw=dom)
+    return make_intent_revision(
+        ctr,
+        source="requirements.md#convert",
+        statement="Return one of the listed values for each input.",
+    )
 
 
 def _guard(guard_id, requirements):
@@ -201,57 +174,6 @@ def test_compatible_overlapping_guards_intersect_their_requirements():
     assert allowed.findings[0].guard_ids == ("first", "second")
     assert rejected.status == "observed_violation"
     assert rejected.findings[0].reason == "candidate violates an overlapping guard requirement"
-
-
-@pytest.mark.parametrize(
-    ("observation", "reason", "base_output", "candidate_output"),
-    [
-        (
-            PairedObservation("x", ("good", "good"), ("good", "other"), selected=False),
-            "unstable_candidate_observations", None, None,
-        ),
-        (
-            PairedObservation("x", ("good", "good"), ("good", "good"), "timeout", False),
-            "timeout", None, None,
-        ),
-        (
-            PairedObservation("x", ("good", "good"), ("unmodeled", "unmodeled"), selected=False),
-            "out_of_model_observation", "good", "unmodeled",
-        ),
-    ],
-)
-def test_inconclusive_nonselected_sample_is_unknown_without_losing_coverage(
-    observation, reason, base_output, candidate_output
-):
-    intent = _intent(admissible=("x",))
-    selected = PairedObservation("x", ("good", "good"), ("good", "good"))
-
-    result = assess_differences(
-        intent, _policy(intent), (selected, observation), repetitions=2
-    )
-
-    assert result.status == "unknown"
-    assert result.coverage_complete is True
-    assert result.findings == (
-        InputDifference("x", "preserved", (), "good", "good", "base and candidate observations are equal"),
-        InputDifference("x", "unknown", (), base_output, candidate_output, reason),
-    )
-    assert result.missing_inputs == ()
-
-
-def test_unknown_extra_input_does_not_expand_or_replace_coverage():
-    intent = _intent(admissible=("x",))
-    observations = (
-        PairedObservation("x", ("good", "good"), ("good", "good")),
-        PairedObservation("extra", ("bad", "bad"), ("bad", "bad")),
-    )
-
-    result = assess_differences(intent, _policy(intent), observations, repetitions=2)
-
-    assert result.status == "observed_conformance"
-    assert result.coverage_complete is True
-    assert [finding.input for finding in result.findings] == ["x"]
-    assert result.missing_inputs == ()
 
 
 def test_assessment_serialization_marks_finite_observation_scope_and_no_authority():

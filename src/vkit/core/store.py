@@ -135,11 +135,20 @@ def read_json(path: Path) -> Any | None:
     return None
 
 
-def _try_lock(handle: Any) -> bool:
+def _init_lock_file(handle: Any) -> None:
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"\0")
+        handle.flush()
+    handle.seek(0)
+
+
+def _try_lock(handle: Any, *, shared: bool = False) -> bool:
     if is_windows:
         import msvcrt
 
         try:
+            handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             return True
         except OSError:
@@ -147,7 +156,8 @@ def _try_lock(handle: Any) -> bool:
     import fcntl
 
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(handle.fileno(), mode | fcntl.LOCK_NB)
         return True
     except OSError:
         return False
@@ -157,6 +167,7 @@ def _unlock(handle: Any) -> None:
     if is_windows:
         import msvcrt
 
+        handle.seek(0)
         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
     else:
         import fcntl
@@ -295,16 +306,21 @@ class Store:
         path = self.run_dir(run_id) / "lock"
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a+b") as handle:
+            _init_lock_file(handle)
             if not _try_lock(handle):
                 raise RuntimeError(f"run {run_id} is already held")
-            yield
+            try:
+                yield
+            finally:
+                _unlock(handle)
 
     def is_alive(self, run_id: str) -> bool:
         path = self.run_dir(run_id) / "lock"
         if not path.exists():
             return False
         with open(path, "a+b") as handle:
-            if not _try_lock(handle):
+            _init_lock_file(handle)
+            if not _try_lock(handle, shared=True):
                 return True
             _unlock(handle)
             return False
@@ -335,12 +351,12 @@ class Store:
     def label_fail(self, check_id: str, identity: str, label: str) -> None:
         check_id = _safe_segment(check_id, "check_id")
         identity = _safe_segment(identity, "identity")
-        self.root.mkdir(parents=True, exist_ok=True)
-        write_json(self.root / "corpus" / f"{check_id}.json",
-                   {**(read_json(self.root / "corpus" / f"{check_id}.json") or {}), identity: label})
-        marker = self.root / "fails" / check_id / identity / "label"
-        if marker.is_file():
-            marker.write_text(label, encoding="utf-8")
+        with self._file_lock("corpus.lock"):
+            corpus_path = self.root / "corpus" / f"{check_id}.json"
+            write_json(corpus_path, {**(read_json(corpus_path) or {}), identity: label})
+            marker = self.root / "fails" / check_id / identity / "label"
+            if marker.is_file():
+                marker.write_text(label, encoding="utf-8")
 
     def retain_fail(self, check_id: str, identity: str, files: dict[str, bytes]) -> None:
         check_id = _safe_segment(check_id, "check_id")
@@ -386,9 +402,10 @@ class Store:
         return read_json(self.root / "baselines.json") or {}
 
     def pin_baseline(self, check_id: str, baseline: dict[str, Any]) -> None:
-        write_json(
-            self.root / "baselines.json", {**self.baselines(), check_id: baseline}
-        )
+        with self._file_lock("baselines.lock"):
+            write_json(
+                self.root / "baselines.json", {**self.baselines(), check_id: baseline}
+            )
 
     def approved(self) -> dict[str, Any]:
         document = read_json(self.root / "approved.json") or {}
@@ -439,22 +456,24 @@ class Store:
                     raise ValueError("obligation inventory maps must be string maps")
 
     @contextmanager
-    def _approval_lock(self) -> Iterator[None]:
+    def _file_lock(self, name: str, label: str | None = None) -> Iterator[None]:
         self.root.mkdir(parents=True, exist_ok=True)
-        with (self.root / "approval.lock").open("a+b") as handle:
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
+        with (self.root / name).open("a+b") as handle:
+            _init_lock_file(handle)
             deadline = time.monotonic() + 10
             while not _try_lock(handle):
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("timed out waiting for the shared approval lock")
+                    raise RuntimeError(f"timed out waiting for the shared {label or name}")
                 time.sleep(0.02)
             try:
                 yield
             finally:
                 _unlock(handle)
+
+    @contextmanager
+    def _approval_lock(self) -> Iterator[None]:
+        with self._file_lock("approval.lock", "approval lock"):
+            yield
 
     def approve(self, entries: dict[str, dict[str, Any]]) -> None:
         for record in entries.values():

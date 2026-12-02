@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from vkit.core.evidence import is_link
 from vkit.core.inputs import canonical_digest
 from vkit.core.store import Store, now
 
@@ -52,7 +53,7 @@ def submit(store: Store, request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _entry(path: Path) -> dict[str, Any]:
-    if path.is_symlink() or not path.is_file():
+    if is_link(path) or not path.is_file():
         raise ValueError("feedback must be a regular Markdown file")
     with path.open(encoding="utf-8") as source:
         text = source.read(500)
@@ -70,7 +71,7 @@ def collect(store: Store, *, kind: str | None = None, offset: int = 0,
     if not 1 <= limit <= 100 or offset < 0:
         raise ValueError("feedback requires limit 1 to 100 and nonnegative offset")
     entries = [_entry(path) for path in (store.root / "feedback").glob("*.md")
-               if not path.is_symlink()]
+               if not is_link(path) and path.is_file()]
     entries = [entry for entry in entries if kind is None or entry["kind"] == kind]
     entries.sort(key=lambda entry: entry["id"])
     entries.sort(key=lambda entry: (*KINDS, "unclassified").index(entry["kind"]))

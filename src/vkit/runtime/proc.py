@@ -101,7 +101,12 @@ def run(argv: Sequence[str], *, cwd: Path, stdout_path: Path, stderr_path: Path,
             )
         except OSError as exc:
             return Exit(None, launch_error=f"{argv[0]}: {exc}")
-        tree = _Tree(proc)
+        try:
+            tree = _Tree(proc)
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
         deadline = time.monotonic() + timeout_seconds
         output_limited = threading.Event()
         output_lock = threading.Lock()
@@ -152,5 +157,5 @@ def run(argv: Sequence[str], *, cwd: Path, stdout_path: Path, stderr_path: Path,
         finally:
             tree.close()
             for reader in readers:
-                reader.join()
+                reader.join(timeout=2.0)
         return Exit(code, output_limited=output_limited.is_set())

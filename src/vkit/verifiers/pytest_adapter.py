@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from vkit.core.outcome import Blocked, BlockedReason
+from ._common import contradiction as _find_contradiction, refuse as _refuse
 from .obligation import CaseObligation, case_results, scenario_results
 from .spec import PytestCheck
 
@@ -196,11 +197,6 @@ def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
 _INTERRUPTED_EXITSTATUSES = frozenset({2, 3, 4})
 
 
-def _refuse(token: str, reason: BlockedReason, detail: str) -> Blocked:
-    """A BLOCKED whose detail leads with a stable token that callers and tests match on."""
-    return Blocked(reason, f"{token}: {detail}")
-
-
 def _read(raw: bytes) -> RunnerReport | Blocked:
     """Decode and shape-check a report, refusing each unusable form with its own token."""
     try:
@@ -289,7 +285,7 @@ def _read(raw: bytes) -> RunnerReport | Blocked:
             )
         parsed.append(TestOutcome(nodeid, outcome, float(duration), message, generator))
 
-    contradiction = _contradiction(parsed)
+    contradiction = _find_contradiction(parsed, lambda t: t.nodeid, lambda t: t.outcome)
     if contradiction is not None:
         return _refuse(
             "report_contradiction", BlockedReason.ARTIFACT_MALFORMED,
@@ -318,16 +314,6 @@ def _is_generator(document: Any) -> bool:
     if deadline is not None and (not isinstance(deadline, (int, float)) or isinstance(deadline, bool)):
         return False
     return isinstance(document["suppress_health_check"], list)
-
-
-def _contradiction(tests: list[TestOutcome]) -> tuple[str, str, str] | None:
-    """One id reported twice with different outcomes, or None. Identical repeats are one result."""
-    seen: dict[str, str] = {}
-    for test in tests:
-        first = seen.setdefault(test.nodeid, test.outcome)
-        if first != test.outcome:
-            return (test.nodeid, first, test.outcome)
-    return None
 
 
 def interpret(raw: bytes, check: PytestCheck) -> AdapterResult | Blocked:

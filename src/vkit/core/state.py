@@ -239,7 +239,7 @@ def comparison(store: Store, project, check: CheckSpec, prior: dict[str, Any] | 
     if candidate in ("BLOCKED", "timeout"):
         return {"outcome": "incomparable", "clearing": "re-accept the reference", "receipts": receipts}
     current = evaluator(check)
-    if current == accepted or not set(accepted) & set(current):
+    if current == accepted:
         return {"outcome": "unchanged", "clearing": None, "receipts": receipts}
     snapshot = store.fail_snapshot(check.id, identity)
     if snapshot:
@@ -256,6 +256,8 @@ def comparison(store: Store, project, check: CheckSpec, prior: dict[str, Any] | 
             return {"outcome": "weakened_check",
                     "clearing": "fix the evaluator or accept the weakening with both runs displayed",
                     "receipts": receipts}
+    if accepted and not set(accepted) & set(current):
+        return {"outcome": "incomparable", "clearing": "re-accept the reference", "receipts": receipts}
     return {"outcome": "unchanged", "clearing": None, "receipts": receipts}
 
 

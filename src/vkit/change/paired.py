@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import stat
 import time
@@ -89,8 +90,11 @@ def _artifact(root: Path, path: Path, media_type: str) -> ArtifactRef:
 
 
 def _write_artifact(root: Path, relative: str, content: bytes, media_type: str) -> ArtifactRef:
-    path = root.joinpath(*relative.split("/"))
+    path = _retained_path(root, relative)
     path.parent.mkdir(parents=True, exist_ok=True)
+    path = _retained_path(root, relative)
+    if is_link(path):
+        raise ValueError(f"artifact path is a filesystem link: {relative}")
     with path.open("xb") as stream:
         stream.write(content)
     return _artifact(root, path, media_type)
@@ -232,7 +236,7 @@ def _source_matches(source: CapturedSource, root: Path) -> bool:
     expected = {item.path: item.raw_sha256 for item in source.files}
     try:
         actual = _tree_files(root)
-        modes_match = all(
+        modes_match = True if os.name == "nt" else all(
             (root.joinpath(*item.path.split("/")).stat().st_mode & 0o111 != 0)
             == (item.mode == "100755")
             for item in source.files
@@ -400,7 +404,8 @@ def _save_report(
         )
     report["status"] = _final_status(report)
     validate("paired execution report", "paired-execution-report.v1.json", report)
-    with (output_dir / "paired-report.json").open("xb") as stream:
+    report_path = _retained_path(output_dir, "paired-report.json")
+    with report_path.open("xb") as stream:
         stream.write(_json_bytes(report))
     return PairedExecution(report["status"], live_binding, report)
 
@@ -477,6 +482,7 @@ def _run_prepared_paired_execution(
     timeout_seconds: float = 10,
     max_shrink_trials: int = 20,
     should_cancel: Callable[[], bool] = lambda: False,
+    shrink_domain: tuple[str, ...] | None = None,
 ) -> PairedExecution:
     _validate_limits(repetitions, timeout_seconds, max_shrink_trials)
     started = time.monotonic()
@@ -758,8 +764,11 @@ def _run_prepared_paired_execution(
         shrink = report["shrinking"]
         shrink["complete"] = False
         shrink["seed_input"] = violation
+        shrink_pool = (
+            bound.request.claim.admissible_inputs if shrink_domain is None else shrink_domain
+        )
         candidates = sorted(
-            (token for token in bound.request.claim.admissible_inputs
+            (token for token in shrink_pool
              if _u32_token(token) < _u32_token(violation)),
             key=int,
         )
@@ -841,8 +850,22 @@ def _run_process(
         return None, None, None, _failure(
             "environment", "infrastructure_failure", "tool_pin_mismatch", str(exc),
         )
-    stdout_path.parent.mkdir(parents=True, exist_ok=True)
-    stderr_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        stdout_rel = stdout_path.absolute().relative_to(output_root.absolute()).as_posix()
+        stderr_rel = stderr_path.absolute().relative_to(output_root.absolute()).as_posix()
+        stdout_path = _retained_path(output_root, stdout_rel)
+        stderr_path = _retained_path(output_root, stderr_rel)
+        stdout_path.parent.mkdir(parents=True, exist_ok=True)
+        stderr_path.parent.mkdir(parents=True, exist_ok=True)
+        stdout_path = _retained_path(output_root, stdout_rel)
+        stderr_path = _retained_path(output_root, stderr_rel)
+        if is_link(stdout_path) or is_link(stderr_path):
+            raise ValueError("process output path is a filesystem link")
+    except (OSError, ValueError) as exc:
+        return None, None, None, _failure(
+            "retained_artifacts", "infrastructure_failure",
+            "retained_artifact_mismatch", str(exc),
+        )
     usage = report["resource_usage"]
     limits = report["resource_limits"]
     if usage["process_invocations"] >= limits["max_process_invocations"]:

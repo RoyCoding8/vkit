@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import argparse
 import json
 import os
@@ -14,7 +13,23 @@ import time
 from collections import Counter
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
+try:
+    from formal.checks._tlc_env import (
+        ROOT,
+        resolve_java,
+        resolve_tlc_jar,
+        sha256_file,
+        tlc_version,
+    )
+except ImportError:
+    from _tlc_env import (  # type: ignore[no-redef]
+        ROOT,
+        resolve_java,
+        resolve_tlc_jar,
+        sha256_file,
+        tlc_version,
+    )
+
 MODEL_DIR = ROOT / "formal" / "models" / "certification"
 SCENARIOS = {
     "bounded": "Differences.cfg",
@@ -28,9 +43,7 @@ MARKER = "VKIT_DIFF_DECISION_V1"
 MAX_OUTPUT = 8 * 1024 * 1024
 CASE_TIMEOUT = 120
 
-
-def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+sha256 = sha256_file
 
 
 def decode_tla_tuple(raw: str) -> tuple[Any, int]:
@@ -400,19 +413,6 @@ def run_case(name: str, cfg_name: str, run_dir: Path, cancel: threading.Event,
     return comparison
 
 
-def resolve_java() -> Path:
-    executable = "java.exe" if os.name == "nt" else "java"
-    java_home = os.environ.get("JAVA_HOME")
-    if java_home:
-        candidate = Path(java_home) / "bin" / executable
-        if candidate.is_file():
-            return candidate.resolve()
-    discovered = shutil.which("java") or (shutil.which("java.exe") if os.name == "nt" else None)
-    if discovered:
-        return Path(discovered).resolve()
-    raise FileNotFoundError("Java not found; set JAVA_HOME or add java to PATH")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compare bounded TLC terminal decisions with VKit's paired evaluator.")
     parser.add_argument("--output", type=Path, default=ROOT / "tmp" / "difference-decisions")
@@ -459,29 +459,18 @@ def main() -> int:
         "errors": [],
     }
     try:
-        sys.path.insert(0, str(ROOT / "src"))
         import vkit
 
         expected_package = (ROOT / "src" / "vkit").resolve()
         if Path(vkit.__file__).resolve().parent != expected_package:
             raise RuntimeError(f"bridge imported VKit from an unexpected location: {vkit.__file__}")
-        if args.jar is None:
-            raise FileNotFoundError("set VKIT_TLA2TOOLS_JAR or pass --jar")
-        tla_jar = args.jar.resolve()
         java = resolve_java()
-        if not tla_jar.is_file():
-            raise FileNotFoundError(f"TLC jar does not exist: {tla_jar}")
-        expected_jar_hash = (ROOT / "examples" / "formal-ci" / "tla2tools.sha256").read_text(encoding="ascii").strip()
-        lifecycle = json.loads((ROOT / "verification" / "manifest.json").read_text(encoding="utf-8"))
-        toolchain = next(item for item in lifecycle["checks"] if item["id"] == "lifecycle-model")["toolchain"]
-        if toolchain["jar_sha256"] != expected_jar_hash:
-            raise ValueError("lifecycle check and repository TLC checksum pins disagree")
-        if sha256(tla_jar) != expected_jar_hash:
-            raise ValueError("TLC jar does not match examples/formal-ci/tla2tools.sha256")
+        tla_jar = resolve_tlc_jar(args.jar)
+        version = tlc_version(java, tla_jar)
         report.update({
             "tlc_jar": str(tla_jar),
             "tlc_jar_sha256": sha256(tla_jar),
-            "tlc_version": toolchain["version"],
+            "tlc_version": version,
             "java_runtime": str(java),
             "java_runtime_sha256": sha256(java),
         })

@@ -250,7 +250,7 @@ def run_container(
             )
     except (OSError, RuntimeError) as exc:
         started = proc.Exit(None, launch_error=str(exc))
-    removed, resolved_id, cleanup_error = _remove_owned(run_id, container_id)
+    removed, resolved_id, cleanup_error = _remove_owned(run_id, container_id if valid_cid else None)
     stored_id = resolved_id if resolved_id and _CID.fullmatch(resolved_id) else None
     descriptor.update(container_id=stored_id, status="removed" if removed else "blocked")
     if cleanup_error:

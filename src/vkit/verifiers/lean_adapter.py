@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from vkit.core.outcome import Blocked, BlockedReason, ScenarioResult
+from ._common import refuse as _refuse
 from .obligation import TheoremObligation, obligation_to_json
 from .spec import LeanCheck, LeanProfile
 
@@ -28,11 +29,6 @@ AUDIT_FLAG = "--theorems"
 
 RUNNER_PATH = Path(__file__).resolve().parent / "lean_runner.py"
 COMPARATOR_RUNNER_PATH = Path(__file__).resolve().parent / "comparator_runner.py"
-
-
-def _refuse(token: str, reason: BlockedReason, detail: str) -> Blocked:
-    """A BLOCKED whose detail leads with a stable token that callers and tests match on."""
-    return Blocked(reason, f"{token}: {detail}")
 
 
 @dataclass(frozen=True)
@@ -84,23 +80,53 @@ class AdapterResult:
         return satisfied, counterexamples
 
 
-def _comparator_result(raw: bytes, variant: LeanCheck) -> AdapterResult | Blocked:
+def _comparator_result(raw: bytes, check: LeanCheck) -> AdapterResult | Blocked:
     try:
         report = json.loads(raw.decode("utf-8"))
+        if not isinstance(report, dict):
+            raise TypeError(f"expected object, got {type(report).__name__}")
         status = report["status"]
     except (UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
         return _refuse("report_malformed", BlockedReason.ARTIFACT_MALFORMED, f"comparator report unreadable: {exc}")
+    version = report.get("version")
+    if type(version) is not int or version != REPORT_VERSION:
+        return _refuse(
+            "report_version", BlockedReason.ARTIFACT_MALFORMED,
+            f"comparator report version is {version!r}; this vkit reads version {REPORT_VERSION} only",
+        )
     if status == "challenge_changed":
         return _refuse("challenge_changed", BlockedReason.NOT_APPROVED,
                        f"the challenge now digests to {report.get('challenge_sha256')}, not the accepted "
-                       f"{variant.challenge_sha256}; a human must accept the new statements")
+                       f"{check.challenge_sha256}; a human must accept the new statements")
     if status == "accepted":
+        if not check.theorems:
+            return _refuse(
+                "report_malformed", BlockedReason.ARTIFACT_MALFORMED,
+                "the check declares no required theorems to accept",
+            )
+        reported_digest = report.get("challenge_sha256")
+        if not isinstance(reported_digest, str) or not reported_digest:
+            return _refuse(
+                "challenge_unknown", BlockedReason.ARTIFACT_MALFORMED,
+                "comparator report recorded no challenge_sha256 digest",
+            )
+        if not check.challenge_sha256 or reported_digest != check.challenge_sha256:
+            return _refuse(
+                "challenge_altered", BlockedReason.SOURCE_CHANGED,
+                f"comparator checked challenge {reported_digest}, not the accepted {check.challenge_sha256}",
+            )
+        exit_code = report.get("exit_code")
+        if type(exit_code) is not int or exit_code != 0:
+            return _refuse(
+                "report_malformed", BlockedReason.ARTIFACT_MALFORMED,
+                f"comparator reported status 'accepted' with exit_code {exit_code!r}",
+            )
         prose = (f"comparator: same statement as the frozen challenge, axioms within "
-                 f"{', '.join(variant.permitted_axioms) or 'none'}, kernel accepted; build sandbox: "
+                 f"{', '.join(check.permitted_axioms) or 'none'}, kernel accepted; build sandbox: "
                  f"{report.get('sandbox')}")
         return AdapterResult(
-            tuple((t, ()) for t in variant.theorems), (), prose,
-            _comparator_trust(report, variant),
+            tuple((t, ()) for t in check.theorems), (), prose,
+            _comparator_trust(report, check),
         )
     if status == "rejected":
         lines = [line for line in str(report.get("output", "")).splitlines() if line.strip()]
@@ -119,21 +145,21 @@ def _axiom_prose(axioms: tuple[str, ...]) -> str:
     return f"the kernel checked it against {', '.join(axioms)}"
 
 
-def _comparator_trust(report: dict[str, Any], variant: LeanCheck) -> dict[str, Any]:
+def _comparator_trust(report: dict[str, Any], check: LeanCheck) -> dict[str, Any]:
     return {
         "schema_version": 1,
         "engine": {"name": "comparator", "version": report.get("comparator_version")},
         "scope": {
             "kind": "lean_theorems",
             "items": [{
-                "module": variant.challenge.module,
-                "source": variant.challenge.path,
-                "source_sha256": variant.challenge_sha256,
-                "theorems": [item.theorem for item in variant.theorems],
+                "module": check.challenge.module,
+                "source": check.challenge.path,
+                "source_sha256": check.challenge_sha256,
+                "theorems": [item.theorem for item in check.theorems],
             }],
             "assumptions": {
                 "status": "policy_bound",
-                "items": [{"permitted_axioms": sorted(variant.permitted_axioms)}],
+                "items": [{"permitted_axioms": sorted(check.permitted_axioms)}],
             },
         },
         "dependencies": {"status": "not_reported", "items": []},
@@ -141,19 +167,19 @@ def _comparator_trust(report: dict[str, Any], variant: LeanCheck) -> dict[str, A
             "status": "not_reported",
             "by_obligation": [
                 {"obligation": f"{item.module}.{item.theorem}", "status": "not_reported", "items": []}
-                for item in variant.theorems
+                for item in check.theorems
             ],
         },
         "independent_check": {"status": "not_provided", "checker": None, "certificate": None},
     }
 
 
-def logical_trust_from_report(report: LeanRun, variant: LeanCheck) -> dict[str, Any]:
+def logical_trust_from_report(report: LeanRun, check: LeanCheck) -> dict[str, Any]:
     """Normalize only facts present in the engine report and accepted check policy."""
     audit = _audit_step(report)
-    records = _audit_records(audit, variant.challenge.module) if audit is not None else {}
+    records = _audit_records(audit, check.challenge.module) if audit is not None else {}
     rows = []
-    for item in variant.theorems:
+    for item in check.theorems:
         axioms = records.get(item.theorem)
         rows.append({
             "obligation": f"{item.module}.{item.theorem}",
@@ -175,7 +201,7 @@ def logical_trust_from_report(report: LeanRun, variant: LeanCheck) -> dict[str, 
             }],
             "assumptions": {
                 "status": "policy_bound",
-                "items": [{"permitted_axioms": sorted(variant.permitted_axioms)}],
+                "items": [{"permitted_axioms": sorted(check.permitted_axioms)}],
             },
         },
         "dependencies": {"status": "not_reported", "items": []},
@@ -192,8 +218,7 @@ def reported_logical_trust(raw: bytes, check: LeanCheck) -> dict[str, Any] | Non
     report = _read(raw)
     if isinstance(report, Blocked):
         return None
-    variant = getattr(check, "variant", None) or check
-    return logical_trust_from_report(report, variant)
+    return logical_trust_from_report(report, check)
 
 
 def source_diagnostics(
@@ -248,25 +273,28 @@ def argv_for(check: LeanCheck, run_dir: Path, python: str | None) -> tuple[str, 
     The runner is the script beside this module, never a path from the environment.
     """
     interpreter = python or sys.executable
-    variant = getattr(check, "variant", None) or check
-    if variant.profile == LeanProfile.UNREVIEWED:
+    if check.profile == LeanProfile.UNREVIEWED:
+        if check.solution is None or not check.challenge_sha256:
+            raise ValueError(
+                "the unreviewed_agent profile requires both a solution module and a challenge_sha256"
+            )
         return (
             interpreter, str(COMPARATOR_RUNNER_PATH),
-            "--comparator", variant.toolchain.comparator or "comparator",
+            "--comparator", check.toolchain.comparator or "comparator",
             "--project-dir", str(Path(check.cwd)),
-            "--challenge-path", variant.challenge.path, "--challenge-sha256", variant.challenge_sha256,
-            "--challenge-module", variant.challenge.module, "--solution-module", variant.solution.module,
-            "--theorems", ",".join(t.theorem for t in variant.theorems),
-            "--axioms", ",".join(variant.permitted_axioms),
+            "--challenge-path", check.challenge.path, "--challenge-sha256", check.challenge_sha256,
+            "--challenge-module", check.challenge.module, "--solution-module", check.solution.module,
+            "--theorems", ",".join(t.theorem for t in check.theorems),
+            "--axioms", ",".join(check.permitted_axioms),
             "--run-dir", str(run_dir), "--report", str(run_dir / check.artifact_name),
         )
     return (
         interpreter, str(RUNNER_PATH),
-        "--lean", variant.toolchain.tool if _is_path(variant.toolchain.tool) else "lean",
-        "--source", _absolute(variant.challenge.path, check),
-        "--module", variant.challenge.module,
-        AUDIT_FLAG, ",".join(t.theorem for t in variant.theorems),
-        "--profile", variant.profile or DEFAULT_PROFILE,
+        "--lean", check.toolchain.tool if _is_path(check.toolchain.tool) else "lean",
+        "--source", _absolute(check.challenge.path, check),
+        "--module", check.challenge.module,
+        AUDIT_FLAG, ",".join(t.theorem for t in check.theorems),
+        "--profile", check.profile or DEFAULT_PROFILE,
         "--run-dir", str(run_dir),
         "--report", str(run_dir / check.artifact_name),
     )
@@ -282,29 +310,33 @@ def _absolute(relative: str, check: Any) -> str:
     return str((root / relative).resolve())
 
 
-def interpret(raw: bytes, check: LeanCheck) -> AdapterResult | Blocked:
+def interpret(
+    raw: bytes,
+    check: LeanCheck,
+    *,
+    measured_challenge_sha256: str | None = None,
+) -> AdapterResult | Blocked:
     """What one Lean run established, or why it established nothing."""
-    variant = getattr(check, "variant", None) or check
-    profile = variant.profile or DEFAULT_PROFILE
+    profile = check.profile or DEFAULT_PROFILE
     if profile == LeanProfile.UNREVIEWED:
-        return _comparator_result(raw, variant)
+        return _comparator_result(raw, check)
     if profile != LeanProfile.REVIEWED:
         return _refuse(
             "profile_unsupported", BlockedReason.ARTIFACT_MALFORMED,
             f"the check selected unsupported Lean profile {profile!r}",
         )
-    if any(item.module != variant.challenge.module for item in variant.theorems):
+    if any(item.module != check.challenge.module for item in check.theorems):
         return _refuse(
             "module_mismatch", BlockedReason.ARTIFACT_MALFORMED,
             "every required theorem must name the same module as the declared "
-            f"challenge {variant.challenge.module!r}",
+            f"challenge {check.challenge.module!r}",
         )
 
     report = _read(raw)
     if isinstance(report, Blocked):
         return report
 
-    expected_version = variant.toolchain.version
+    expected_version = check.toolchain.version
     if not isinstance(expected_version, str) or not expected_version.strip():
         return _refuse(
             "toolchain_unpinned", BlockedReason.TOOL_MISSING,
@@ -324,32 +356,35 @@ def interpret(raw: bytes, check: LeanCheck) -> AdapterResult | Blocked:
             f"the check pins Lean {expected_version}, but the report names "
             f"Lean {actual_version}",
         )
-    expected_theorems = tuple(item.theorem for item in variant.theorems)
-    expected_source = Path(_absolute(variant.challenge.path, check)).resolve()
+    expected_theorems = tuple(item.theorem for item in check.theorems)
+    expected_source = Path(_absolute(check.challenge.path, check)).resolve()
     reported_source = Path(report.source)
     if not reported_source.is_absolute():
         reported_source = Path(check.cwd) / reported_source
-    if (report.module != variant.challenge.module
+    if (report.module != check.challenge.module
             or report.profile != profile
             or reported_source.resolve() != expected_source
             or report.theorems != expected_theorems):
         return _refuse(
             "module_mismatch", BlockedReason.ARTIFACT_MALFORMED,
-            f"the check names module {variant.challenge.module!r}, source "
+            f"the check names module {check.challenge.module!r}, source "
             f"{str(expected_source)!r}, profile {profile!r}, and theorem list "
             f"{expected_theorems!r}, but the report names module {report.module!r}, "
             f"source {report.source!r}, profile {report.profile!r}, and theorem "
             f"list {report.theorems!r}",
         )
 
-    challenge = Path(_absolute(variant.challenge.path, check))
-    if not challenge.is_file():
-        return _refuse(
-            "challenge_absent", BlockedReason.ARTIFACT_MISSING,
-            f"the approved challenge module {challenge} does not exist, so the run "
-            "compared nothing against anything",
-        )
-    measured = _digest(challenge)
+    if measured_challenge_sha256 is not None:
+        measured = measured_challenge_sha256
+    else:
+        challenge = Path(_absolute(check.challenge.path, check))
+        if not challenge.is_file():
+            return _refuse(
+                "challenge_absent", BlockedReason.ARTIFACT_MISSING,
+                f"the approved challenge module {challenge} does not exist, so the run "
+                "compared nothing against anything",
+            )
+        measured = _digest(challenge)
     if not report.challenge_sha256:
         return _refuse(
             "challenge_unknown", BlockedReason.ARTIFACT_MALFORMED,
@@ -420,7 +455,7 @@ def interpret(raw: bytes, check: LeanCheck) -> AdapterResult | Blocked:
         )
     audit_errors = [m for m in audit.get("messages", ()) if m["severity"] == "error"]
     if audit_errors:
-        missing = sorted(_unresolved(audit, variant))
+        missing = sorted(_unresolved(audit, check))
         return _refuse(
             "theorem_absent", BlockedReason.SCENARIO_UNKNOWN,
             f"the axiom audit did not resolve "
@@ -428,12 +463,23 @@ def interpret(raw: bytes, check: LeanCheck) -> AdapterResult | Blocked:
             f"{', '.join(missing) if missing else audit_errors[0]['data']}. A "
             "theorem the kernel could not name is not a theorem that holds.",
         )
+    unparsed_audit = [m for m in audit.get("messages", ()) if m["severity"] == "unparsed"]
+    if unparsed_audit:
+        return _refuse(
+            "report_malformed", BlockedReason.ARTIFACT_MALFORMED,
+            f"the axiom audit emitted unparsed Lean output: {unparsed_audit[0]['data'][:200]}",
+        )
+    if audit.get("exit_code") != 0:
+        return _refuse(
+            "audit_failed", BlockedReason.INTERNAL_ERROR,
+            f"the axiom audit exited {audit.get('exit_code')}, so its output is not a valid audit",
+        )
 
-    records = _audit_records(audit, variant.challenge.module)
-    permitted = frozenset(variant.permitted_axioms)
-    logical_trust = logical_trust_from_report(report, variant)
+    records = _audit_records(audit, check.challenge.module)
+    permitted = frozenset(check.permitted_axioms)
+    logical_trust = logical_trust_from_report(report, check)
     observations: list[tuple[TheoremObligation, tuple[str, ...]]] = []
-    for obligation in variant.theorems:
+    for obligation in check.theorems:
         axioms = records.get(obligation.theorem)
         if axioms is None:
             return _refuse(
@@ -477,7 +523,9 @@ def _first_error(steps: list[dict]) -> str:
     for step in steps:
         for message in step.get("messages", ()):
             if message["severity"] == "error":
-                return message["data"].strip().splitlines()[0]
+                lines = message["data"].strip().splitlines()
+                if lines:
+                    return lines[0]
     return f"exit {steps[0].get('exit_code')}"
 
 

@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -14,7 +12,25 @@ import time
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
+try:
+    from formal.checks._tlc_env import (
+        ROOT,
+        expected_tlc_sha256,
+        hidden_window,
+        resolve_java,
+        resolve_tlc_jar,
+        tlc_version,
+    )
+except ImportError:
+    from _tlc_env import (  # type: ignore[no-redef]
+        ROOT,
+        expected_tlc_sha256,
+        hidden_window,
+        resolve_java,
+        resolve_tlc_jar,
+        tlc_version,
+    )
+
 CHECK_ID = "lifecycle-model"
 MODEL_REL = Path("formal/models/lifecycle/Attempts.tla")
 CONFIG_REL = Path("formal/models/lifecycle/Attempts.cfg")
@@ -25,6 +41,7 @@ PROPERTIES = [
     "InterruptedHasNoResult",
     "IdentityPinned",
     "PublishedAttemptComplete",
+    "CancelledQueuedNeverStarts",
 ]
 
 
@@ -37,9 +54,9 @@ def _environment() -> dict[str, str]:
     env["PYTHONPATH"] = os.pathsep.join(
         [str(ROOT / "src"), *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))]
     )
+    env.setdefault("VKIT_ALLOW_YES", "1")
     os.environ["PYTHONPATH"] = env["PYTHONPATH"]
     os.environ["PATH"] = env["PATH"]
-    sys.path.insert(0, str(ROOT / "src"))
     import vkit
 
     if Path(vkit.__file__).resolve().parent != ROOT / "src/vkit":
@@ -47,18 +64,10 @@ def _environment() -> dict[str, str]:
     return env
 
 
-def _hidden_window() -> dict[str, Any]:
-    if os.name != "nt":
-        return {}
-    from vkit.runtime.nowindow import hidden_window
-
-    return hidden_window()
-
-
 def _run(argv: list[str], cwd: Path, env: dict[str, str], *, expected: frozenset[int] = frozenset({0})) -> dict[str, Any]:
     done = subprocess.run(
         argv, cwd=cwd, env=env, capture_output=True, text=True, check=False,
-        timeout=240, **_hidden_window(),
+        timeout=240, **hidden_window(),
     )
     if done.returncode not in expected:
         raise RuntimeError(
@@ -81,18 +90,26 @@ def _cli(project: Path, env: dict[str, str], *args: str,
     )
 
 
-def _manifest(config: str) -> dict[str, Any]:
+def _manifest(config: str, *, jar_sha256: str, version: str) -> dict[str, Any]:
     raw = json.loads((ROOT / "verification/manifest.json").read_text(encoding="utf-8"))
     check = next(item for item in raw["checks"] if item["id"] == CHECK_ID)
     check["config"] = config
     check["inputs"] = [MODEL_REL.as_posix(), config]
     check["subject"]["paths"] = [MODEL_REL.as_posix(), config]
     check["properties"] = PROPERTIES
+    check["toolchain"] = {"tool": "tlc", "version": version, "jar_sha256": jar_sha256}
     raw["checks"] = [check]
     return raw
 
 
-def _new_project(directory: Path, env: dict[str, str], *, wrong_pass: bool = False) -> Path:
+def _new_project(
+    directory: Path,
+    env: dict[str, str],
+    *,
+    jar_sha256: str,
+    version: str,
+    wrong_pass: bool = False,
+) -> Path:
     directory.mkdir(parents=True, exist_ok=False)
     model = (ROOT / MODEL_REL).read_text(encoding="utf-8")
     config = (ROOT / CONFIG_REL).read_text(encoding="utf-8")
@@ -105,7 +122,10 @@ def _new_project(directory: Path, env: dict[str, str], *, wrong_pass: bool = Fal
     config_path.write_text(config, encoding="utf-8", newline="\n")
     (directory / "verification").mkdir(exist_ok=True)
     (directory / "verification/manifest.json").write_text(
-        json.dumps(_manifest(CONFIG_REL.as_posix()), indent=2) + "\n",
+        json.dumps(
+            _manifest(CONFIG_REL.as_posix(), jar_sha256=jar_sha256, version=version),
+            indent=2,
+        ) + "\n",
         encoding="utf-8",
     )
     _run(["git", "init", "-q"], directory, env)
@@ -156,7 +176,7 @@ def _stop_worker(run_id: str, store: Any, env: dict[str, str]) -> None:
     if os.name == "nt":
         done = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                               capture_output=True, text=True, check=False, env=env,
-                              timeout=15, **_hidden_window())
+                              timeout=15, **hidden_window())
         if done.returncode != 0 and _process_alive(pid):
             raise RuntimeError(f"could not stop worker {pid}: {done.stdout} {done.stderr}")
     else:
@@ -230,7 +250,6 @@ def _runtime_observations(directory: Path, env: dict[str, str]) -> dict[str, Any
     if first["job_id"] != second["job_id"] or first["run_id"] == second["run_id"]:
         raise RuntimeError("concurrent submissions did not create distinct attempts for one job")
 
-    # Let cancellation and command completion contend at the same release barrier.
     barrier = threading.Barrier(2)
 
     def cancel_at_release() -> None:
@@ -256,7 +275,6 @@ def _runtime_observations(directory: Path, env: dict[str, str]) -> dict[str, Any
     if pointer_before_loss is None or pointer_before_loss["run_id"] != raced["run_id"]:
         raise RuntimeError("completed attempt did not publish an intact evidence pointer")
 
-    # Keep the sibling worker active while recovery observes its death. It must not publish.
     _stop_worker(second["run_id"], store, env)
     interrupted = _wait_state(store, second["run_id"], "interrupted")
     if interrupted.get("outcome") is not None:
@@ -322,25 +340,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run the registered lifecycle TLC self-check.")
     parser.add_argument("--output", type=Path, default=ROOT / ".audit/lifecycle-model")
     args = parser.parse_args()
-    jar_raw = os.environ.get("VKIT_TLA2TOOLS_JAR", "").strip()
-    if not jar_raw or not Path(jar_raw).is_file():
-        raise RuntimeError("VKIT_TLA2TOOLS_JAR must name the pinned tla2tools.jar")
-    expected_jar = (ROOT / "examples/formal-ci/tla2tools.sha256").read_text(encoding="ascii").strip()
-    observed_jar = hashlib.sha256(Path(jar_raw).read_bytes()).hexdigest()
-    if observed_jar != expected_jar:
-        raise RuntimeError(f"TLC jar digest mismatch: expected {expected_jar}, got {observed_jar}")
     env = _environment()
-    java = shutil.which("java", path=env.get("PATH"))
-    if not java:
-        raise RuntimeError("the pinned TLC run requires Java on PATH or under JAVA_HOME")
+    jar = resolve_tlc_jar(env=env)
+    java = resolve_java(env=env)
+    jar_sha256 = expected_tlc_sha256()
+    version = tlc_version(java, jar)
     args.output.mkdir(parents=True, exist_ok=True)
     run_root = Path(tempfile.mkdtemp(prefix="run-", dir=args.output))
 
-    static = _new_project(run_root / "model", env)
+    static = _new_project(run_root / "model", env, jar_sha256=jar_sha256, version=version)
     static_record = _run_model_case(static, env, "PASS")
 
     observations = _runtime_observations(run_root / "runtime", env)
-    bad_project = _new_project(run_root / "negative", env, wrong_pass=True)
+    bad_project = _new_project(
+        run_root / "negative", env, jar_sha256=jar_sha256, version=version, wrong_pass=True
+    )
     bad_record = _run_model_case(bad_project, env, "FAIL")
     counterexamples = (bad_record.get("obligations") or {}).get("counterexamples", [])
     if not any(item.get("obligation", {}).get("obligation") == "NoFalsePass"

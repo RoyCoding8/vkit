@@ -7,7 +7,7 @@ from typing import Any
 
 from vkit.change.certification import ChangeCertificationRequest
 from vkit.change.methods import ChangeMethodPlan, KaniMethod
-from vkit.core.evidence import _retained_path, is_link
+from vkit.core.evidence import _retained_path, is_link, retained_files
 from vkit.core.inputs import CapturedSource, canonical_digest
 from vkit.change.intent import BoundChangeRequest, _bind_captured_policy
 from vkit.rust.kani_result import classify_kani_result
@@ -84,6 +84,14 @@ def _check_execution(
     for side, capture in (("base", program.base), ("candidate", program.candidate)):
         if _read(root, f"captures/{side}.json") != capture.to_json():
             raise ValueError("delegated proof capture differs")
+        side_root = _retained_path(root, f"engine/{side}")
+        actual_paths = {
+            path.relative_to(side_root).as_posix()
+            for path in retained_files(side_root)
+        }
+        expected_paths = {file.path for file in capture.files}
+        if actual_paths != expected_paths:
+            raise ValueError("delegated proof source file set differs")
         for file in capture.files:
             if _retained_path(root, f"engine/{side}/{file.path}").read_bytes() != file.content:
                 raise ValueError("delegated proof source bytes differ")
@@ -146,10 +154,12 @@ def validate_claim_acceptance(record: dict[str, Any], directory: Path, base: Cap
     root = directory / "change-output"
     acceptance_path = root / ACCEPTANCE_PATH
     if not isinstance(delegated, dict) or delegated.get("status") != "accepted":
-        if is_link(acceptance_path) or acceptance_path.exists():
+        if is_link(root) or is_link(acceptance_path) or acceptance_path.exists():
             raise ValueError("unpublished claim acceptance artifact")
         return
-    if (record["state"] != "done" or (directory / "cancel").exists()
+    cancel_path = directory / "cancel"
+    if (record["state"] != "done" or is_link(cancel_path) or cancel_path.exists()
+            or is_link(root) or not root.is_dir()
             or report["stopped"] is not None or report["status"] != "model_verified"
             or _read(root, "change-certification.json") != report):
         raise ValueError("claim acceptance is cancelled, incomplete or stale")

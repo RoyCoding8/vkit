@@ -106,3 +106,31 @@ def test_vkit_mcp_imports_cleanly_in_isolation():
         capture_output=True, text=True, timeout=30, **NO_WINDOW,
     )
     assert done.returncode == 0, done.stderr
+
+
+def test_evidence_export_rejects_in_tree_and_symlink_outputs(make_project, tmp_path):
+    from vkit.mcp import Server
+
+    project = make_project({"ok.py": PASSES}, [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"])])
+    server = Server(project)
+    body, is_error = server.call("check_run", {"check_ids": ["ok"], "wait_seconds": 60})
+    assert not is_error
+    run_id = body["runs"][0]["run_id"]
+
+    inside, is_error = server.call("evidence_export", {"run_id": run_id, "output": str(project / "exported")})
+    assert is_error and "outside the project working tree" in inside["error"]
+
+    symlink_target = tmp_path / "real_out"
+    symlink_path = tmp_path / "link_out"
+    symlink_path.symlink_to(symlink_target)
+    linked, is_error = server.call("evidence_export", {"run_id": run_id, "output": str(symlink_path)})
+    assert is_error and "symlink" in linked["error"]
+
+
+def test_mcp_server_call_catches_project_error(tmp_path):
+    from vkit.mcp import Server
+
+    not_a_repo = tmp_path / "plain"
+    not_a_repo.mkdir()
+    body, is_error = Server(not_a_repo).call("status", {})
+    assert is_error and "error" in body

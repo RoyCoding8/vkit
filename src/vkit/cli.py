@@ -13,33 +13,86 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Sequence
 
-from vkit.core import query
-from vkit.core.manifest import Manifest, ManifestError
-from vkit.runtime.paths import Project, ProjectError
-from vkit.core.schemas import SchemaValidationError
+from vkit.cli_accept import (
+    Refused,
+    _accept_card,
+    _accept_proposal,
+    _definition_record,
+    _inventory_record,
+    _oracle_diff,
+    _pinned_or_refuse,
+    run_accept,
+)
+from vkit.cli_render import (
+    _emit,
+    _outcome_line,
+    _run_view_line,
+    _sentinel_line,
+    render_doctor,
+    render_features,
+    render_gate,
+    render_model_compare,
+    render_status,
+)
 from vkit.console.settings import load_launcher_settings, load_settings, save_settings
-from vkit.core.store import Store, now
 from vkit.console.workspaces import remember
+from vkit.core import query
+from vkit.core.acceptance import (
+    AGENT_MARKERS,
+    EXIT_BLOCKED,
+    EXIT_FAILED,
+    EXIT_INTERNAL,
+    EXIT_INVALID,
+    EXIT_OK,
+    EXIT_UNAVAILABLE,
+    _command_has_agent_marker,
+    _corpus,
+    _def_change,
+    _demonstrated_label,
+    _inventory_diff,
+    _prior_acceptances,
+    run_exit_code,
+    verdict_exit_code,
+)
+from vkit.core.manifest import ManifestError
+from vkit.core.schemas import SchemaValidationError
+from vkit.core.store import Store, now
+from vkit.runtime.paths import Project, ProjectError
 
-EXIT_OK = 0
-EXIT_FAILED = 1
-EXIT_INVALID = 2
-EXIT_BLOCKED = 3
-EXIT_INTERNAL = 4
-EXIT_UNAVAILABLE = 5
-
-_RESULT_EXIT = {"PASS": EXIT_OK, "FAIL": EXIT_FAILED, "BLOCKED": EXIT_BLOCKED}
-_VERDICT_EXIT = {"READY": EXIT_OK, "REJECTED": EXIT_FAILED, "BLOCKED": EXIT_BLOCKED}
-
-
-class Refused(Exception):
-    def __init__(self, message: str, code: int) -> None:
-        super().__init__(message)
-        self.code = code
-
-
-def _emit(payload: dict[str, Any], as_json: bool, human: str) -> None:
-    print(json.dumps(payload, indent=2) if as_json else human)
+__all__ = [
+    "AGENT_MARKERS",
+    "EXIT_BLOCKED",
+    "EXIT_FAILED",
+    "EXIT_INTERNAL",
+    "EXIT_INVALID",
+    "EXIT_OK",
+    "EXIT_UNAVAILABLE",
+    "Refused",
+    "_accept_card",
+    "_accept_proposal",
+    "_command_has_agent_marker",
+    "_confirm",
+    "_corpus",
+    "_def_change",
+    "_definition_record",
+    "_demonstrated_label",
+    "_emit",
+    "_inventory_diff",
+    "_inventory_record",
+    "_oracle_diff",
+    "_outcome_line",
+    "_parent_commands",
+    "_pinned_or_refuse",
+    "_prior_acceptances",
+    "_run_view_line",
+    "_sentinel_line",
+    "_telemetry",
+    "build_parser",
+    "cmd_accept",
+    "main",
+    "run_exit_code",
+    "verdict_exit_code",
+]
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -82,24 +135,56 @@ def _remember_workspace(project: Project, source: str) -> None:
         print(f"warning: could not remember VKit workspace: {exc}", file=sys.stderr, flush=True)
 
 
-def _outcome_line(record: dict[str, Any]) -> str:
-    outcome = record.get("outcome") or {}
-    subject_id = record.get("subject", {}).get("id", record.get("check_id"))
-    line = f"{subject_id}: {outcome.get('result', record['state'].upper())}"
-    if outcome.get("reason"):
-        line += f" ({outcome['reason']}) {outcome.get('detail', '')}".rstrip()
-    for scenario in outcome.get("scenarios", []):
-        line += f"\n  [{scenario['result']}] {scenario['id']}: {scenario['observation']}"
-    return line + f"\n  run {record['run_id']}"
+def _telemetry(project: Any, event: str) -> None:
+    import time
+
+    try:
+        root = Store.of(project).root
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / "telemetry.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"event": event, "project": str(getattr(project, "root", "")),
+                                     "ts": time.time()}) + "\n")
+    except OSError:
+        pass
+
+
+def _parent_commands(depth: int = 2) -> tuple[list[str], bool]:
+    commands, pid, degraded = [], os.getppid(), False
+    for _ in range(depth):
+        try:
+            commands.append(Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace"))
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            degraded = True
+            break
+        if pid <= 1:
+            break
+    return commands, degraded
+
+
+def _confirm(args: argparse.Namespace, description: str, question: str,
+             project: Project | None = None) -> str | None:
+    if args.yes:
+        if os.environ.get("VKIT_ALLOW_YES") != "1":
+            raise Refused("this action needs operator confirmation; run it interactively or set "
+                          "VKIT_ALLOW_YES in the operator environment:\n" + description, EXIT_INVALID)
+        commands, degraded = _parent_commands()
+        if degraded:
+            _telemetry(project, "provenance_walk_degraded") if project else None
+        if any(_command_has_agent_marker(command) for command in commands):
+            raise Refused("this acceptance was spawned by an agent hook chain, not an operator; "
+                          "a human must accept it:\n" + description, EXIT_INVALID)
+        return "operator_env" if sys.stdin.isatty() else "shell_env"
+    if args.json or not sys.stdin.isatty():
+        raise Refused("review this and confirm it interactively as the operator (or set "
+                      "VKIT_ALLOW_YES):\n" + description, EXIT_INVALID)
+    print(description)
+    return "interactive" if input(f"{question} [y/N] ").strip().lower() == "y" else None
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     report = query.doctor(_context(args))
-    lines = [f"project : {report['project']}", f"state   : {report['state_root']}"]
-    for f in report["findings"]:
-        lines.append(f"  [{'ok  ' if f['ok'] else 'FAIL'}] {f.get('prerequisite', f['check'])}: {f['detail']}")
-    lines.append("ready" if report["ok"] else "not ready")
-    _emit(report, args.json, "\n".join(lines))
+    _emit(report, args.json, render_doctor(report))
     return EXIT_OK if report["ok"] else EXIT_BLOCKED
 
 
@@ -125,18 +210,7 @@ def cmd_feedback_list(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     report = query.status(_context(args), args.path or ())
-    lines = [f"gate: {report['gate']['verdict']} - {report['gate']['reason']}"]
-    for check in report["checks"]:
-        lines.append(f"  {check['state']:<14} {check['id']}  [{check['category']}] {check['inputs']['scope']}")
-    for component in report["formal"]:
-        lines.append(f"  {component['state']:<14} {component['id']}  [verus_source, required_api]")
-        if component["detail"]:
-            lines.append(f"    {component['detail']}")
-    for path in report["unmapped_paths"]:
-        lines.append(f"  no check reads {path}")
-    if report["needs_run"]:
-        lines.append("run: vkit check run --needed")
-    _emit(report, args.json, "\n".join(lines))
+    _emit(report, args.json, render_status(report))
     return EXIT_OK
 
 
@@ -148,13 +222,10 @@ def cmd_gate(args: argparse.Namespace) -> int:
             raise Refused("the committed gate requires --candidate, --target and --output", EXIT_INVALID)
         report = run_gate(_context(args).project, args.candidate, args.target, Path(args.output))
         _emit(report, args.json, f"{report['verdict']}: {report['reason']}")
-        return EXIT_OK if report["verdict"] == "READY" else EXIT_FAILED if report["verdict"] == "FAILED" else EXIT_BLOCKED
+        return verdict_exit_code(report["verdict"])
     report = query.status(_context(args))["gate"]
-    lines = [f"{report['verdict']}: {report['reason']}"]
-    lines += [f"  {c['state']:<14} {c['id']}" for c in report["checks"]]
-    lines += [f"  {c['state']:<14} {c['id']} [formal]" for c in report.get("formal", [])]
-    _emit(report, args.json, "\n".join(lines))
-    return _VERDICT_EXIT[report["verdict"]]
+    _emit(report, args.json, render_gate(report))
+    return verdict_exit_code(report["verdict"])
 
 
 def cmd_check_run(args: argparse.Namespace) -> int:
@@ -184,13 +255,13 @@ def cmd_check_run(args: argparse.Namespace) -> int:
             if (record.get("outcome") or {}).get("result") == "FAIL" and check_id in manifest.checks:
                 ctx.store.retain_fail(check_id,
                                       canonical_digest(evaluator_digests(manifest.require(check_id))), tree)
-    results = {(r.get("outcome") or {}).get("result", "BLOCKED" if r["state"] == "interrupted" else None)
-               for r in records}
     _emit({"command": "check run", "runs": records}, args.json,
           "\n".join(_outcome_line(r) for r in records) or "every check is fresh; nothing to run")
-    for result in ("FAIL", "BLOCKED"):
-        if result in results:
-            return _RESULT_EXIT[result]
+    codes = {run_exit_code(r) for r in records}
+    if EXIT_FAILED in codes:
+        return EXIT_FAILED
+    if EXIT_BLOCKED in codes:
+        return EXIT_BLOCKED
     return EXIT_OK
 
 
@@ -220,35 +291,20 @@ def cmd_verify(args: argparse.Namespace) -> int:
         raise Refused(str(exc), EXIT_BLOCKED) from exc
     view = query.run_view(ctx, record["run_id"], sections=args.section)
     _emit(view, args.json, _run_view_line(view))
-    return _RESULT_EXIT.get((view["summary"].get("outcome") or {}).get("result"), EXIT_OK)
+    return run_exit_code(view["summary"])
 
 
 def cmd_model_compare(args: argparse.Namespace) -> int:
     from vkit.formal.transitions import compare_transition_request
 
     report = compare_transition_request(_read_json_file(args.request, "transition comparison request"))
-    lines = [f"model comparison: {report['kind']} ({report['scope']})"]
-    for delta in report["deltas"]:
-        witness = delta["witness"]
-        lines.append(f"  {delta['kind']}: {delta['removed']} removed, {delta['added']} added; "
-                     f"{witness['side']} witness from {witness['initial_state']} "
-                     f"in {len(witness['path'])} steps")
-        for step in witness["path"]:
-            lines.append(f"    {step['source']} --{step['action']}({step['input']})--> {step['target']}")
-        if "probe" in witness:
-            probe = witness["probe"]
-            lines.append(f"    inspect {probe['state']} with {probe['action']}({probe['input']})")
-        lines.append(f"    difference present in {witness['side']}: {', '.join(witness['difference'])}")
-    if "reason" in report:
-        lines.append(report["reason"])
-    lines.append("Explicit finite models only; no source proof or code approval.")
-    _emit(report, args.json, "\n".join(lines))
+    _emit(report, args.json, render_model_compare(report))
     return {"equivalent": EXIT_OK, "different": EXIT_FAILED}.get(report["kind"], EXIT_BLOCKED)
 
 
 def cmd_change_certify(args: argparse.Namespace) -> int:
-    from vkit.core import jobs
     from vkit.change.methods import parse_kani_toolchain
+    from vkit.core import jobs
 
     ctx = _context(args)
     wait_seconds = query.validate_wait_seconds(args.wait)
@@ -264,10 +320,7 @@ def cmd_change_certify(args: argparse.Namespace) -> int:
     if view is None:
         raise Refused(f"no run {record['run_id']!r}", EXIT_INVALID)
     _emit(view, args.json, _run_view_line(view))
-    result = (view["summary"].get("outcome") or {}).get("result")
-    if result is not None:
-        return _RESULT_EXIT.get(result, EXIT_BLOCKED)
-    return EXIT_BLOCKED if view["summary"]["state"] == "interrupted" else EXIT_OK
+    return run_exit_code(view["summary"])
 
 
 def cmd_run_show(args: argparse.Namespace) -> int:
@@ -277,11 +330,8 @@ def cmd_run_show(args: argparse.Namespace) -> int:
                           artifact_offset=args.artifact_offset, artifact_limit=args.artifact_limit)
     if view is None:
         raise Refused(f"no run {args.run!r}", EXIT_INVALID)
-    summary = view["summary"]
     _emit(view, args.json, _run_view_line(view))
-    if summary["state"] == "done":
-        return _RESULT_EXIT[(summary.get("outcome") or {}).get("result", "BLOCKED")]
-    return EXIT_BLOCKED if summary["state"] == "interrupted" else EXIT_OK
+    return run_exit_code(view["summary"])
 
 
 def cmd_run_cancel(args: argparse.Namespace) -> int:
@@ -306,30 +356,7 @@ def cmd_run_wait(args: argparse.Namespace) -> int:
     record = wait(ctx.store, args.run, args.timeout)
     view = query.run_view(ctx, record["run_id"], sections=args.section)
     _emit(view, args.json, _run_view_line(view))
-    return _RESULT_EXIT.get((view["summary"].get("outcome") or {}).get("result"), EXIT_BLOCKED)
-
-
-def _run_view_line(view: dict[str, Any]) -> str:
-    summary = view["summary"]
-    lines = [_outcome_line(summary)]
-    if "change_certification" in summary:
-        shadow = summary["change_certification"]
-        lines.append(f"shadow analysis: {shadow['status']} ({summary.get('assurance') or 'empirical'}, no approval authority)")
-        if shadow["requirement"] is not None:
-            lines.append(f"requirement: {shadow['requirement']['source']}")
-        if "delegated_claim" in shadow:
-            delegated = shadow["delegated_claim"]
-            lines.append(f"delegated claim: {delegated['status']}")
-            if "acceptance" in delegated:
-                lines.append(f"acceptance evidence: {delegated['acceptance']['path']}")
-            elif "reason" in delegated:
-                lines.append(f"claim reason: {delegated['reason']}")
-    for section in ("diagnostics", "obligations", "provenance", "artifacts"):
-        if section in view:
-            lines.append(f"{section}: {json.dumps(view[section], ensure_ascii=False)}")
-    if "log" in view:
-        lines.append(view["log"]["text"])
-    return "\n\n".join(line for line in lines if line)
+    return run_exit_code(view["summary"], unfinished=EXIT_BLOCKED)
 
 
 def cmd_run_retry(args: argparse.Namespace) -> int:
@@ -343,7 +370,7 @@ def cmd_run_retry(args: argparse.Namespace) -> int:
     if not args.detach:
         record = jobs.wait(ctx.store, record["run_id"])
     _emit(record, args.json, _outcome_line(record))
-    return _RESULT_EXIT.get((record.get("outcome") or {}).get("result"), EXIT_OK)
+    return run_exit_code(record)
 
 
 def cmd_evidence_export(args: argparse.Namespace) -> int:
@@ -363,69 +390,7 @@ def cmd_evidence_replay(args: argparse.Namespace) -> int:
     if not args.detach:
         record = jobs.wait(ctx.store, record["run_id"])
     _emit(record, args.json, _outcome_line(record))
-    return _RESULT_EXIT.get((record.get("outcome") or {}).get("result"), EXIT_OK)
-
-
-AGENT_MARKERS = ("vkit_hook", "claude", "codex", "deepai", "aider", "mcp")
-
-
-def _telemetry(project: Any, event: str) -> None:
-    import time
-
-    try:
-        root = Store.of(project).root
-        root.mkdir(parents=True, exist_ok=True)
-        with (root / "telemetry.jsonl").open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"event": event, "project": str(getattr(project, "root", "")),
-                                     "ts": time.time()}) + "\n")
-    except OSError:
-        pass
-
-
-def _parent_commands(depth: int = 2) -> tuple[list[str], bool]:
-    commands, pid, degraded = [], os.getppid(), False
-    for _ in range(depth):
-        try:
-            commands.append(Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace"))
-            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
-        except (OSError, IndexError, ValueError):
-            degraded = True
-            break
-        if pid <= 1:
-            break
-    return commands, degraded
-
-
-def _command_has_agent_marker(command: str) -> bool:
-    for raw in command.lower().split():
-        token = raw.strip("\"'")
-        if not token:
-            continue
-        base = token.replace("\\", "/").rsplit("/", 1)[-1]
-        stem = os.path.splitext(base)[0]
-        if base in AGENT_MARKERS or stem in AGENT_MARKERS or any(base.startswith(f"{m}-") for m in AGENT_MARKERS):
-            return True
-    return False
-
-
-def _confirm(args: argparse.Namespace, description: str, question: str,
-             project: Project | None = None) -> str | None:
-    if args.yes:
-        if os.environ.get("VKIT_ALLOW_YES") != "1":
-            raise Refused("this action needs operator confirmation; run it interactively or set "
-                          "VKIT_ALLOW_YES in the operator environment:\n" + description, EXIT_INVALID)
-        commands, degraded = _parent_commands()
-        if degraded:
-            _telemetry(project, "provenance_walk_degraded") if project else None
-        if any(_command_has_agent_marker(command) for command in commands):
-            raise Refused("this acceptance was spawned by an agent hook chain, not an operator; "
-                          "a human must accept it:\n" + description, EXIT_INVALID)
-        return "operator_env" if sys.stdin.isatty() else "shell_env"
-    if args.json or not sys.stdin.isatty():
-        raise Refused("review this and confirm it interactively as the operator (or set "
-                      "VKIT_ALLOW_YES):\n" + description, EXIT_INVALID)
-    print(description)
-    return "interactive" if input(f"{question} [y/N] ").strip().lower() == "y" else None
+    return run_exit_code(record)
 
 
 def cmd_proposals(args: argparse.Namespace) -> int:
@@ -450,339 +415,8 @@ def cmd_reject(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _accept_proposal(args: argparse.Namespace, ctx: query.Context) -> int:
-    from vkit.core.proposals import ProposalError, apply, find
-
-    try:
-        proposal = find(ctx.store, args.proposal)
-        via = _confirm(args, proposal.describe(), "apply this proposal to the working tree?", ctx.project)
-        if via is None:
-            print("nothing accepted")
-            return EXIT_BLOCKED
-        accepted = apply(ctx.project, ctx.store, proposal)
-        if accepted:
-            from vkit.core.evidence import backend_identity
-            from vkit.core.manifest import parse_manifest
-            from vkit.core.state import evaluator_digests, sentinel as probe
-
-            manifest = parse_manifest(ctx.project)
-            _pinned_or_refuse(manifest, accepted)
-            from vkit.core.state import evaluator
-            for c in accepted:
-                ctx.store.retain_evaluator(c, evaluator(manifest.require(c)))
-            checked = {c: probe(ctx.project, manifest.require(c)) for c in accepted}
-            ctx.store.approve({manifest.digest(c): _definition_record(
-                manifest, c, backend_identity(manifest.require(c)), checked[c], via,
-                evaluator_digests(manifest.require(c))) for c in accepted})
-            ctx.store.approve({"__inventory__": _inventory_record(ctx.store, manifest, accepted, via)})
-    except ProposalError as exc:
-        raise Refused(str(exc), EXIT_INVALID) from exc
-    _emit({"proposal": proposal.digest, "accepted_checks": accepted}, args.json,
-          f"applied proposal {proposal.digest[:12]}; accepted checks: {', '.join(accepted) or 'none'}")
-    return EXIT_OK
-
-
-_LIST_FIELDS = ("required_scenarios", "required_tests", "scenarios", "inputs")
-
-
-def _def_change(old: Any, new: Any) -> tuple[str, list[str]]:
-    if not isinstance(old, dict):
-        return "incomparable", ["prior accepted definition not recorded"]
-    changes = [(key, old.get(key), new.get(key)) for key in sorted(set(old) | set(new))
-               if old.get(key) != new.get(key)]
-    if not changes:
-        return "unchanged", []
-    stronger = weaker = False
-    lines = []
-    for key, was, current in changes:
-        lines.append(f"{key}: {was!r} -> {current!r}")
-        if key in _LIST_FIELDS:
-            was, current = was or [], current or []
-            if not set(was) <= set(current):
-                weaker = True
-            if not set(current) <= set(was):
-                stronger = True
-        elif key == "timeout_seconds":
-            if was is None or current is None:
-                stronger = weaker = True
-            else:
-                stronger = stronger or current < was
-                weaker = weaker or current > was
-        else:
-            stronger = weaker = True
-    label = ("strengthening" if stronger and not weaker else
-             "weakening" if weaker and not stronger else "incomparable")
-    return label, lines
-
-
-def _demonstrated_label(label: str, demo: dict[str, int] | None) -> str:
-    if label != "strengthening":
-        return label
-    if not demo or not demo["added"]:
-        return "strengthening (unproven: no rejection corpus)"
-    return f"strengthening (declared: {demo['added']} added obligation(s), not executed)"
-
-
-def _corpus(prior_definition: Any, entry: Any) -> dict[str, int]:
-    prior = prior_definition if isinstance(prior_definition, dict) else {}
-    return {"added": sum(len(set(entry.get(key) or ()) - set(prior.get(key) or ())) for key in _LIST_FIELDS)}
-
-
-def _prior_acceptances(approved: dict[str, Any], check_id: str) -> list[dict[str, Any]]:
-    records = [r for r in approved.values()
-               if r.get("kind") == "check_definition" and r.get("check_id") == check_id]
-    return sorted(records, key=lambda r: r.get("accepted_at") or "")
-
-
-def _oracle_diff(store: Store, prior: dict[str, Any], check) -> list[str]:
-    import difflib
-
-    from vkit.core.state import evaluator
-    from vkit.verifiers.spec import ExternalCheck
-
-    if isinstance(getattr(check, "variant", None) or check, ExternalCheck):
-        return ["oracle: external check - evaluator content is not pinned"]
-    was = store.evaluator_bytes(check.id, (prior.get("oracle") or {}).get("digest"))
-    if was is None:
-        return ["oracle: prior evaluator bytes are not retained (pre byte-store acceptance)"]
-    current = evaluator(check)
-    changed = [name for name in sorted(set(was) | set(current)) if was.get(name) != current.get(name)]
-    lines = ["oracle byte diff vs last acceptance: " + ("; ".join(changed) or "unchanged")]
-    for name in changed:
-        diff = list(difflib.unified_diff(
-            was.get(name, b"").decode("utf-8", "replace").splitlines(),
-            current.get(name, b"").decode("utf-8", "replace").splitlines(),
-            fromfile=f"{name} (accepted)", tofile=f"{name} (candidate)", lineterm=""))
-        lines += [f"  {line}" for line in diff[:20]]
-    return lines
-
-
-def _sentinel_line(found: dict[str, Any]) -> str:
-    if found["verdict"] == "rejects":
-        return "null-subject sentinel: rejects the null subject (" + ", ".join(found["subject"]) + " emptied)"
-    if found["verdict"] == "vacuous":
-        return ("null-subject sentinel: VACUOUS - the evaluator passes with "
-                + ", ".join(found["subject"]) + " emptied")
-    if found["verdict"] == "timeout":
-        return "null-subject sentinel: TIMEOUT - no artifact before the probe deadline; a slow evaluator proves nothing"
-    if found["verdict"] == "error":
-        return "null-subject sentinel: ERROR - the probe produced no judgeable artifact (crash or missing report)"
-    return {"not_bound": "null-subject sentinel: NOT BOUND - no subject path distinct from the evaluator",
-            "exempt": "null-subject sentinel: exempt for this check kind",
-            "unavailable": "null-subject sentinel: unavailable - " + found.get("detail", "unknown")}[found["verdict"]]
-
-
-def _accept_card(manifest, identities, pending, formal_records, approved, snapshot, store, sentinels=None) -> list[str]:
-    from vkit.core.state import sentinel
-
-    sentinels = sentinels or {}
-    lines = []
-    for check_id in pending:
-        entry = manifest.entries[check_id]
-        check = manifest.require(check_id)
-        priors = _prior_acceptances(approved, check_id)
-        prior = priors[-1] if priors else None
-        label, changes = _def_change((prior or {}).get("definition"), entry)
-        demo = _corpus((prior or {}).get("definition"), entry)
-        lines.append(f"{check_id} ({manifest.digest(check_id)[:12]}): "
-                     f"{_demonstrated_label(label, demo)} vs last acceptance"
-                     + (f" ({prior.get('accepted_at')}, {prior.get('confirmed_via') or 'unrecorded'})"
-                        if prior else ""))
-        lines += [f"  {change}" for change in changes]
-        if prior is not None:
-            first_label, _ = _def_change(priors[0].get("definition"), entry)
-            if priors[0] is not prior:
-                lines.append(f"  {_demonstrated_label(first_label, demo)} vs first acceptance"
-                             f" ({priors[0].get('accepted_at')}, {priors[0].get('confirmed_via') or 'unrecorded'})")
-            lines += ["  " + line for line in _oracle_diff(store, prior, check)]
-        lines.append("  " + _sentinel_line(sentinels.get(check_id) or sentinel(snapshot.project, check)))
-        last = store.latest(check_id)
-        lines.append("  evidence: " + (f"last run {last['run_id']} {last['result']}" if last
-                                        else "no finished run - accept-before-run relies on this card"))
-        lines.append("  inputs: " + ", ".join(entry.get("inputs", ())))
-        lines.append("  checker identity: " + json.dumps(identities[check_id], sort_keys=True))
-    for component_id, (record, execution) in formal_records.items():
-        component = manifest.require_component(component_id)
-        lines += [f"formal component {component_id} ({component.digest[:12]})",
-                  json.dumps(component.to_json(), indent=2),
-                  "coverage: required_api; assurance: trusted_engine; method: verus_source",
-                  "checker identity: " + json.dumps(execution, sort_keys=True)]
-    sets = [snapshot.inputs(c.inputs) for c in manifest.checks.values()]
-    uncovered = [f for f in snapshot.files if not any(s.covers(f) for s in sets)]
-    lines.append("uncovered paths: " + (", ".join(uncovered[:20])
-                + (f" (+{len(uncovered) - 20} more)" if len(uncovered) > 20 else "") if uncovered else "none"))
-    return lines
-
-
-def _inventory_diff(previous: dict[str, Any] | None, inventory: dict[str, Any],
-                    required: dict[str, bool] | None = None) -> list[str]:
-    if previous is None:
-        return []
-    lines = []
-    for key, prefix in (("checks", "obligation inventory: "), ("formal_required", "formal obligations: ")):
-        was, current = previous.get(key, {}), inventory[key]
-        delta = {"removed": sorted(set(was) - set(current)), "added": sorted(set(current) - set(was)),
-                 "rebound": sorted(name for name in current if was.get(name) != current[name])}
-        if any(delta.values()):
-            lines.append(prefix + json.dumps(delta))
-    lines += [f"formal obligation no longer required: {name} (still bound until --drop {name})"
-              for name in sorted(previous.get("formal_required", {}))
-              if required is not None and name not in required]
-    lines += [f"formal obligation demoted: {name} (still bound until --drop {name})"
-              for name in sorted(previous.get("formal_required", {}))
-              if required is not None and required.get(name) is False]
-    lines += [f"drop requested: {name} (last evidence run {run})"
-              for name, run in sorted(inventory["dropped"].items())
-              if previous.get("dropped", {}).get(name) != run]
-    lines += [f"drop marker cleared by this acceptance revision: {name} (slot re-accepted; its obligations bind again)"
-              for name in sorted(previous.get("dropped", {})) if name not in inventory["dropped"]]
-    return lines
-
-
-def _definition_record(manifest, check_id: str, identity: dict[str, Any],
-                       checked: dict[str, Any], via: str, files: dict[str, str]) -> dict[str, Any]:
-    from vkit.core.inputs import canonical_digest
-    from vkit.verifiers.spec import ExternalCheck
-
-    external = isinstance(getattr(manifest.require(check_id), "variant", None) or manifest.require(check_id),
-                          ExternalCheck)
-    return {"kind": "check_definition", "check_id": check_id, "accepted_at": now(), "confirmed_via": via,
-            "backend": identity, "definition": manifest.entries[check_id],
-            "oracle": {"files": files, "digest": canonical_digest(files), "sentinel": checked,
-                       "external": external}}
-
-
-def _inventory_record(store: Store, manifest: Manifest, ids: list[str], via: str,
-                      *, dropped: dict[str, str] | None = None,
-                      formal: dict[str, str] | None = None,
-                      drop_names: tuple[str, ...] = ()) -> dict[str, Any]:
-    from vkit.core.state import approved_inventory
-
-    base = approved_inventory(store.approved()) or {}
-    checks = {**base.get("checks", {}), **{c: manifest.digest(c) for c in ids}}
-    formal_required = {**base.get("formal_required", {}), **(formal or {})}
-    for name in (*(dropped or {}), *drop_names):
-        checks.pop(name, None)
-        formal_required.pop(name, None)
-    reaccepted = {*ids, *(formal or {})}
-    return {"kind": "obligation_inventory", "accepted_at": now(),
-            "checks": checks,
-            "formal_required": formal_required,
-            "dropped": {**{n: r for n, r in base.get("dropped", {}).items() if n not in reaccepted},
-                        **(dropped or {})},
-            "confirmed_via": via}
-
-
-def _pinned_or_refuse(manifest, check_ids: list[str]) -> None:
-    from vkit.core.state import evaluator_gaps
-
-    for check_id in check_ids:
-        gaps = evaluator_gaps(manifest.require(check_id))
-        if gaps:
-            raise Refused(f"{check_id}: evaluator content is not pinned ({'; '.join(gaps)}); "
-                          "an empty oracle would match every future edit, so acceptance is refused", EXIT_INVALID)
-
-
 def cmd_accept(args: argparse.Namespace) -> int:
-    ctx = _context(args)
-    if args.proposal:
-        return _accept_proposal(args, ctx)
-    try:
-        manifest = ctx.require_manifest()
-        explicit = bool(args.check or args.component)
-        wanted = args.check or ([] if explicit else sorted(manifest.checks))
-        components = args.component or ([] if explicit else sorted(manifest.components))
-        for check_id in wanted:
-            manifest.require(check_id)
-        for component_id in components:
-            manifest.require_component(component_id)
-    except ManifestError as exc:
-        raise Refused(str(exc), EXIT_INVALID) from exc
-    approved = ctx.store.approved()
-    from vkit.core.evidence import backend_identity
-    from vkit.core.state import evaluator_digests, oracle_matches, sentinel
-
-    identities = {c: backend_identity(manifest.require(c)) for c in wanted}
-    pending = [c for c in wanted if not oracle_matches(approved, manifest.require(c), manifest.digest(c))]
-    _pinned_or_refuse(manifest, pending)
-    sentinels = {check_id: sentinel(ctx.project, manifest.require(check_id)) for check_id in pending}
-    oracle = {check_id: evaluator_digests(manifest.require(check_id)) for check_id in pending}
-    from vkit.core.state import comparison, evaluator
-
-    comparisons = {}
-    for check_id in pending:
-        priors = _prior_acceptances(approved, check_id)
-        outcome = comparison(ctx.store, ctx.project, manifest.require(check_id), priors[-1] if priors else None)
-        comparisons[check_id] = outcome
-        if outcome["outcome"] == "weakened_check":
-            raise Refused(f"{check_id}: weakened_check - the candidate evaluator passes a retained legitimate "
-                          "FAIL; acceptance is refused: " + json.dumps(outcome["receipts"], indent=2),
-                          EXIT_BLOCKED)
-        if outcome["outcome"] == "incomparable":
-            raise Refused(f"{check_id}: incomparable - the accepted evaluator cannot run against the current "
-                          f"candidate; clearing: {outcome['clearing']}", EXIT_BLOCKED)
-    from vkit.formal.verus import ExecutionSetupError, resolve_execution
-    from vkit.core.inputs import canonical_digest
-
-    formal_records = {}
-    for component_id in components:
-        component = manifest.require_component(component_id)
-        try:
-            execution = resolve_execution(component)
-        except ExecutionSetupError as exc:
-            raise Refused(str(exc), EXIT_BLOCKED) from exc
-        record = {"kind": "formal_policy", "policy_sha256": component.digest,
-                  "package_sha256": component.package.sha256,
-                  "checker_sha256": canonical_digest(execution["semantic"])}
-        if any(approved.get(component.digest, {}).get(key) != value for key, value in record.items()):
-            formal_records[component_id] = (record, execution["semantic"])
-    from vkit.core.inputs import Snapshot
-    from vkit.core.state import approved_inventory
-
-    previous = approved_inventory(approved)
-    inventory = {"kind": "obligation_inventory", "accepted_at": now(),
-                 "checks": dict((previous or {}).get("checks", {})),
-                 "formal_required": dict((previous or {}).get("formal_required", {})),
-                 "dropped": {name: run for name, run in (previous or {}).get("dropped", {}).items()
-                             if name not in wanted and name not in components}}
-    inventory["checks"].update({c: manifest.digest(c) for c in wanted})
-    inventory["formal_required"].update({c: manifest.require_component(c).digest for c in components
-                                          if manifest.require_component(c).required})
-    for name in args.drop or ():
-        inventory["checks"].pop(name, None)
-        inventory["formal_required"].pop(name, None)
-        last = ctx.store.latest(name) or ctx.store.latest_for("formal_goal", name)
-        if last is not None and last.get("result") == "FAIL":
-            inventory["dropped"][name] = last["run_id"]
-    lines = _accept_card(manifest, identities, pending, formal_records, approved, Snapshot(ctx.project),
-                         ctx.store, sentinels)
-    for check_id, outcome in comparisons.items():
-        lines.append(f"{check_id} comparison: {outcome['outcome']}"
-                     + (f" - clearing: {outcome['clearing']}" if outcome["clearing"] else ""))
-    lines += _inventory_diff(previous, inventory, {c: comp.required for c, comp in manifest.components.items()})
-    inventory_changed = previous != {k: inventory[k] for k in ("checks", "formal_required", "dropped")}
-    if not pending and not formal_records and not inventory_changed:
-        _emit({"accepted": [], "accepted_components": [], "pending": []}, args.json,
-              "every named definition is already accepted")
-        return EXIT_OK
-    via = _confirm(args, "\n".join(lines), f"accept {len(pending) + len(formal_records)} definition(s)?", ctx.project)
-    if via is None:
-        print("nothing accepted")
-        return EXIT_BLOCKED
-    records = {manifest.digest(c): _definition_record(manifest, c, identities[c], sentinels[c], via, oracle[c])
-               for c in pending}
-    records.update({manifest.require_component(c).digest: {**entry, "accepted_at": now(), "confirmed_via": via}
-                    for c, (entry, _) in formal_records.items()})
-    records["__inventory__"] = _inventory_record(ctx.store, manifest, wanted, via,
-                                                  dropped=inventory["dropped"],
-                                                  formal=inventory["formal_required"],
-                                                  drop_names=tuple(args.drop or ()))
-    for check_id in pending:
-        ctx.store.retain_evaluator(check_id, evaluator(manifest.require(check_id)))
-    ctx.store.approve(records)
-    _emit({"accepted": pending, "accepted_components": list(formal_records), "confirmed_via": via}, args.json,
-          f"accepted ({via}): {', '.join(pending + list(formal_records))}")
-    return EXIT_OK
+    return run_accept(args, _context(args), _confirm)
 
 
 def cmd_baseline(args: argparse.Namespace) -> int:
@@ -811,13 +445,7 @@ def cmd_features(args: argparse.Namespace) -> int:
     report = query.status(_context(args))
     if report["feature_error"]:
         raise Refused(report["feature_error"], EXIT_INVALID)
-    lines = []
-    for feature in report["features"]:
-        lines.append(f"[{'verified ' if feature['verified'] else 'UNVERIFIED'}] {feature['id']}: {feature['behavior']}")
-        lines += [f"    reach: {step}" for step in feature["how_to_reach"]]
-        lines += [f"    gap: {gap}" for gap in feature["gaps"]]
-        lines += [f"    problem: {problem}" for problem in feature["problems"]]
-    _emit({"features": report["features"]}, args.json, "\n".join(lines) or "no feature map")
+    _emit({"features": report["features"]}, args.json, render_features(report["features"]))
     return EXIT_OK if report["features"] and all(f["verified"] for f in report["features"]) else EXIT_BLOCKED
 
 
@@ -845,11 +473,10 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_tools(args: argparse.Namespace) -> int:
+    from vkit.core.categories import INFRASTRUCTURE_TOOLS
     from vkit.mcp import BY_NAME, Server
 
     project = _context(args).project
-    from vkit.core.categories import INFRASTRUCTURE_TOOLS
-
     name = args.enable or args.disable
     if name:
         if name not in BY_NAME or name in INFRASTRUCTURE_TOOLS:
@@ -1076,7 +703,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
         return exc.code
     except (ValueError, ManifestError, SchemaValidationError) as exc:
-        _emit({"error": str(exc), "exit_code": EXIT_INVALID}, args.json, str(exc))
+        if args.json:
+            print(json.dumps({"error": str(exc), "exit_code": EXIT_INVALID}))
+        else:
+            print(str(exc), file=sys.stderr)
         return EXIT_INVALID
     except Exception as exc:  # noqa: BLE001
         print(f"internal error: {type(exc).__name__}: {exc}", file=sys.stderr)

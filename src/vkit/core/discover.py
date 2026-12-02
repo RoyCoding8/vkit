@@ -382,7 +382,7 @@ def _read_package_json(root: Path, inspection: Inspection, test_configs: PythonT
 
 
 def _node_range_satisfied(declared: str, measured: str | None) -> bool | None:
-    """Whether this node meets a `>=X` or `X` major range; None for anything else."""
+    """Whether this node meets a `>=X`/`<Y`/`<=Y` or `X` major range; None for anything else."""
     if measured is None:
         return None
     match = re.search(r"v?(\d+)\.", measured)
@@ -390,8 +390,16 @@ def _node_range_satisfied(declared: str, measured: str | None) -> bool | None:
         return None
     have = int(match.group(1))
     floor = re.search(r">=\s*v?(\d+)", declared)
-    if floor is not None:
-        return have >= int(floor.group(1))
+    ceiling_lt = re.search(r"<(?!=)\s*v?(\d+)", declared)
+    ceiling_le = re.search(r"<=\s*v?(\d+)", declared)
+    if floor is not None or ceiling_lt is not None or ceiling_le is not None:
+        if floor is not None and have < int(floor.group(1)):
+            return False
+        if ceiling_lt is not None and have >= int(ceiling_lt.group(1)):
+            return False
+        if ceiling_le is not None and have > int(ceiling_le.group(1)):
+            return False
+        return True
     major = re.fullmatch(r"[\^~]?\s*v?(\d+)(?:\.x)?", declared.strip())
     if major is not None:
         return have == int(major.group(1))
@@ -439,6 +447,7 @@ def _read_python_config(root: Path, inspection: Inspection, test_configs: Python
         "tox.ini": "tox.ini",
         "setup.cfg": "setup.cfg [tool:pytest]",
     }
+    seen_runners: set[str] = set()
     for config in test_configs.declarations:
         name = config.file
         text = _read_text(root, name)
@@ -449,6 +458,9 @@ def _read_python_config(root: Path, inspection: Inspection, test_configs: Python
         inspection.files_read.append(name)
         label = labels[name]
         inspection.test_configuration.append(label)
+        if config.runner in seen_runners:
+            continue
+        seen_runners.add(config.runner)
         if config.runner == "tox":
             argv = ("tox",)
             line = _line_of(text, "[testenv")
@@ -480,14 +492,14 @@ def _read_python_config(root: Path, inspection: Inspection, test_configs: Python
 
 def _python_spec_satisfied(declared: str) -> bool | None:
     """Whether this interpreter meets a `>=`/`<` requires-python bound; None for anything else."""
-    floor = re.search(r">=\s*(\d+)\.(\d+)", declared)
-    ceiling = re.search(r"<\s*(\d+)\.(\d+)", declared)
+    floor = re.search(r">=\s*(\d+)(?:\.(\d+))?", declared)
+    ceiling = re.search(r"<(?!=)\s*(\d+)(?:\.(\d+))?", declared)
     if floor is None and ceiling is None:
         return None
     current = (sys.version_info.major, sys.version_info.minor)
-    if floor is not None and current < (int(floor.group(1)), int(floor.group(2))):
+    if floor is not None and current < (int(floor.group(1)), int(floor.group(2) or 0)):
         return False
-    return ceiling is None or current < (int(ceiling.group(1)), int(ceiling.group(2)))
+    return ceiling is None or current < (int(ceiling.group(1)), int(ceiling.group(2) or 0))
 
 
 _MAKE_TARGET = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)")

@@ -120,9 +120,10 @@ def test_a_partial_accept_cannot_rebind_a_removed_obligation(make_project):
 def test_dropping_a_fresh_fail_obligation_stays_rejected_until_an_acceptance_rebinds_the_slot(make_project):
     from vkit.core import query
 
-    project = make_project({"ok.py": PASSES, "bad.py": DRIVER + 'report([("bad", False, "nope")])\n'},
+    bad_driver = DRIVER + 'import pathlib\nreport([("bad", pathlib.Path("subject.py").read_text().strip() == "ok", "read")])\n'
+    project = make_project({"ok.py": PASSES, "bad.py": bad_driver, "subject.py": "nope\n"},
                            [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"]),
-                            scenario_check("bad", "bad.py", scenarios=["bad"], inputs=["bad.py"])])
+                            scenario_check("bad", "bad.py", scenarios=["bad"], inputs=["bad.py", "subject.py"])])
     vkit(project, "check", "run", "--check", "ok", "--check", "bad")
     _shrink(project, [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"])])
     assert vkit(project, "accept", "--drop", "bad", "--yes")[0] == 0
@@ -131,10 +132,11 @@ def test_dropping_a_fresh_fail_obligation_stays_rejected_until_an_acceptance_reb
     assert query.status(query.open_context(project))["gate"]["verdict"] == "REJECTED"
     import json
 
+    (project / "subject.py").write_text("ok\n", encoding="utf-8")
     (project / "verification" / "manifest.json").write_text(json.dumps({
         "schema_version": 3, "description": "test project",
         "checks": [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"]),
-                   scenario_check("bad", "ok.py", scenarios=["ok"], inputs=["ok.py"])]}), encoding="utf-8")
+                   scenario_check("bad", "bad.py", scenarios=["bad"], inputs=["bad.py", "subject.py"])]}), encoding="utf-8")
     assert vkit(project, "accept", "--check", "bad", "--yes")[0] == 0
     assert vkit(project, "check", "run", "--check", "bad")[0] == 0
     assert query.status(query.open_context(project))["gate"]["verdict"] == "READY"
@@ -321,7 +323,7 @@ def test_registered_bundles_actually_flip():
                 name = line[4:].split("(")[0]
                 nodes[name] = f"{path.relative_to(root).as_posix()}::{name}"
     env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
-           "PYTHONPATH": str(root / "tests"), "VKIT_FLIP_MUTANT": "1",
+           "PYTHONPATH": os.pathsep.join([str(root / "src"), str(root / "tests")]), "VKIT_FLIP_MUTANT": "1",
            "VKIT_ALLOW_YES": "1", "HOME": os.environ.get("HOME", ""), "TMPDIR": os.environ.get("TMPDIR", "")}
     for doubt in state.DOUBTS:
         mutant, honest = doubt.falsifier

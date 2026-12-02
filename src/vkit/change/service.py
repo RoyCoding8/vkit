@@ -133,7 +133,7 @@ def run_change_methods(
                     report["delegated_claim"] = {"status": "accepted", "acceptance": ref.to_json()}
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 report["delegated_claim"] = {"status": "unknown", "reason": str(exc)}
-            if should_cancel() and report["delegated_claim"]["status"] != "accepted":
+            if should_cancel() and report["delegated_claim"]["status"] not in {"accepted", "refuted"}:
                 report.update(status="unknown", stopped="cancelled")
     _write_artifact(root, "change-certification.json", _json_bytes(report), "application/json")
     return report

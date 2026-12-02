@@ -43,7 +43,6 @@ class ScenarioReading:
         return satisfied, counterexamples
 
 
-
 def read_scenarios(raw: bytes, required: tuple[str, ...]) -> ScenarioReading:
     try:
         document = parse_artifact(raw)
@@ -54,8 +53,15 @@ def read_scenarios(raw: bytes, required: tuple[str, ...]) -> ScenarioReading:
         return ScenarioReading((), Blocked(BlockedReason.ARTIFACT_EMPTY, "the artifact listed no scenarios"))
     scenarios = tuple(ScenarioResult(item["id"], item["result"] == "PASS", item["observation"])
                       for item in document["scenarios"])
-    known = {s.scenario_id for s in scenarios}
-    missing = [s for s in required if s not in known]
+    seen_ids: set[str] = set()
+    for scenario in scenarios:
+        if scenario.scenario_id in seen_ids:
+            return ScenarioReading((), Blocked(
+                BlockedReason.ARTIFACT_MALFORMED,
+                f"the artifact reports duplicate scenario {scenario.scenario_id!r}",
+            ))
+        seen_ids.add(scenario.scenario_id)
+    missing = [s for s in required if s not in seen_ids]
     if missing:
         return ScenarioReading(scenarios, Blocked(
             BlockedReason.SCENARIO_UNKNOWN, f"the artifact never reported required scenario(s): {', '.join(missing)}"))
@@ -64,19 +70,14 @@ def read_scenarios(raw: bytes, required: tuple[str, ...]) -> ScenarioReading:
     return ScenarioReading(scenarios, measurements=measurements)
 
 
-def _variant(check: Any) -> Any:
-    return getattr(check, "variant", None) or check
-
-
 def _substituted(parts: tuple, run_dir: Path, interpreter: str) -> tuple[str, ...]:
     return tuple(str(p).replace("{{run_dir}}", str(run_dir)).replace("{{python}}", interpreter) for p in parts)
 
 
 def _runner(check: Any, run_dir: Path, python: str | None) -> tuple[str, ...]:
-    variant = _variant(check)
     interpreter = python or sys.executable
-    return (*_substituted((variant.runner.executable,), run_dir, interpreter),
-            *_substituted(variant.runner.base_argv, run_dir, interpreter))
+    return (*_substituted((check.runner.executable,), run_dir, interpreter),
+            *_substituted(check.runner.base_argv, run_dir, interpreter))
 
 
 def _scenario_argv(check: Any, run_dir: Path, python: str | None) -> tuple[str, ...]:
@@ -85,19 +86,19 @@ def _scenario_argv(check: Any, run_dir: Path, python: str | None) -> tuple[str, 
 
 def _pytest_argv(check: Any, run_dir: Path, python: str | None) -> tuple[str, ...]:
     return (*_runner(check, run_dir, python), "-p", pytest_adapter.PLUGIN_NAME,
-            pytest_adapter.REPORT_FLAG, str(run_dir / check.artifact_name), *_variant(check).required_tests)
+            pytest_adapter.REPORT_FLAG, str(run_dir / check.artifact_name), *check.required_tests)
 
 
 def _property_argv(check: Any, run_dir: Path, python: str | None) -> tuple[str, ...]:
-    variant = _variant(check)
     return (*_runner(check, run_dir, python), "-p", pytest_adapter.PLUGIN_NAME, "-p", PROPERTY_PLUGIN,
             pytest_adapter.REPORT_FLAG, str(run_dir / check.artifact_name),
-            property_adapter.SETTINGS_FLAG, property_adapter.settings_token(variant), *variant.required_tests)
+            property_adapter.SETTINGS_FLAG, property_adapter.settings_token(check), *check.required_tests)
 
 
 def _node_argv(check: Any, run_dir: Path, python: str | None) -> tuple[str, ...]:
-    variant = _variant(check)
-    files, pattern = node_adapter.argv_selectors(variant.required_tests)
+    files, pattern = node_adapter.argv_selectors(check.required_tests)
+    if not files and pattern:
+        raise ValueError(pattern)
     executable, *base = _runner(check, run_dir, python)
     return (executable, *base, node_adapter.isolation_flag(executable),
             "--test-reporter", node_adapter.reporter_argv_token(),
@@ -109,15 +110,15 @@ ADAPTERS: dict[CheckKind, Adapter] = {
     CheckKind.SCENARIO: Adapter(CheckKind.SCENARIO, _scenario_argv,
                                 lambda check, raw: read_scenarios(raw, tuple(o.test_id for o in check.required_scenarios))),
     CheckKind.PYTEST: Adapter(CheckKind.PYTEST, _pytest_argv,
-                              lambda check, raw: pytest_adapter.interpret(raw, _variant(check))),
+                              lambda check, raw: pytest_adapter.interpret(raw, check)),
     CheckKind.NODE_TEST: Adapter(CheckKind.NODE_TEST, _node_argv,
-                                 lambda check, raw: node_adapter.interpret(raw, _variant(check))),
+                                 lambda check, raw: node_adapter.interpret(raw, check)),
     CheckKind.PROPERTY: Adapter(CheckKind.PROPERTY, _property_argv,
-                                lambda check, raw: property_adapter.interpret(raw, _variant(check))),
+                                lambda check, raw: property_adapter.interpret(raw, check)),
     CheckKind.LEAN: Adapter(CheckKind.LEAN, lean_adapter.argv_for,
-                            lambda check, raw: lean_adapter.interpret(raw, _variant(check))),
+                            lambda check, raw: lean_adapter.interpret(raw, check)),
     CheckKind.TLC: Adapter(CheckKind.TLC, tlc_adapter.argv_for,
-                           lambda check, raw: tlc_adapter.interpret(raw, _variant(check))),
+                           lambda check, raw: tlc_adapter.interpret(raw, check)),
     CheckKind.STATIC: Adapter(CheckKind.STATIC, _scenario_argv,
                               lambda check, raw: static_adapter.read(raw, check.cwd.as_posix().rstrip("/") + "/")),
 }

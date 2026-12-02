@@ -224,3 +224,93 @@ def test_committed_gate_reports_invalid_project_as_request_error(tmp_path, capsy
                  "--output", str(tmp_path / "out"), "--project", str(tmp_path / "missing"), "--json"])
     assert code == EXIT_INVALID
     assert "does not exist" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_run_exit_code_and_verdict_exit_code_handle_interrupted_and_scoped():
+    from vkit.core.acceptance import (
+        EXIT_BLOCKED,
+        EXIT_FAILED,
+        EXIT_OK,
+        run_exit_code,
+        verdict_exit_code,
+    )
+
+    assert run_exit_code({"state": "interrupted", "outcome": None}) == EXIT_BLOCKED
+    assert run_exit_code({"state": "done", "outcome": {"result": "PASS"}}) == EXIT_OK
+    assert run_exit_code({"state": "done", "outcome": {"result": "FAIL"}}) == EXIT_FAILED
+    assert run_exit_code({"state": "done", "outcome": {"result": "BLOCKED"}}) == EXIT_BLOCKED
+    assert run_exit_code({"state": "running", "outcome": None}) == EXIT_OK
+    assert run_exit_code({"state": "running", "outcome": None}, unfinished=EXIT_BLOCKED) == EXIT_BLOCKED
+    assert verdict_exit_code("READY") == EXIT_OK
+    assert verdict_exit_code("READY_SCOPED") == EXIT_OK
+    assert verdict_exit_code("REJECTED") == EXIT_FAILED
+    assert verdict_exit_code("FAILED") == EXIT_FAILED
+    assert verdict_exit_code("BLOCKED") == EXIT_BLOCKED
+
+
+def test_accept_proposal_refuses_unpinned_evaluator_before_mutating_tree(make_project, monkeypatch):
+    from helpers import DRIVER, scenario_check
+    from vkit.cli import EXIT_INVALID, main
+    from vkit.core.proposals import pending, submit
+    from vkit.core.store import Store
+    from vkit.runtime.paths import open_project
+
+    project = make_project({"ok.py": DRIVER + 'report([("ok", True, "ok")])\n'},
+                           [scenario_check("ok", "ok.py", scenarios=["ok"], inputs=["ok.py"])])
+    opened = open_project(project)
+    store = Store.of(opened)
+    bad_check = scenario_check("missing_driver", "does_not_exist.py", scenarios=["ok"], inputs=["ok.py"])
+    proposal = submit(opened, store, {
+        "rationale": "Add unpinned check with a new file",
+        "checks": [bad_check],
+        "files": {"extra.txt": "should not be written\n"},
+    })
+    monkeypatch.setenv("VKIT_ALLOW_YES", "1")
+    monkeypatch.setattr("vkit.cli._parent_commands", lambda: ([], False))
+    code = main(["accept", "--proposal", proposal.digest[:12], "--yes", "--project", str(project)])
+    assert code == EXIT_INVALID
+    assert not (project / "extra.txt").exists()
+    assert len(pending(store)) == 1
+
+
+def test_cli_validation_error_writes_to_stderr_in_human_mode(make_project, capsys, tmp_path):
+    from vkit.cli import EXIT_INVALID, main
+
+    project = make_project({"README.md": "hi\n"}, [], accept=False)
+    bad_req = tmp_path / "bad.json"
+    bad_req.write_text("{not-json", encoding="utf-8")
+    code = main(["model", "compare", "--request", str(bad_req), "--project", str(project)])
+    captured = capsys.readouterr()
+    assert code == EXIT_INVALID
+    assert captured.out == ""
+    assert "not valid UTF-8 JSON" in captured.err
+
+
+def test_comment_lint_supports_single_file_and_directive_exemptions(tmp_path):
+    import subprocess
+    import sys
+    from helpers import NO_WINDOW, ROOT
+
+    script = ROOT / "scripts" / "tools" / "comment_lint.py"
+    clean = tmp_path / "clean.py"
+    clean.write_text(
+        "#!/usr/bin/env python3\n"
+        "x = 1  # noqa: E501\n"
+        "y = 2  # NOQA\n"
+        "z = 3  # type: ignore\n"
+        "a = 4  # pragma: no cover\n"
+        "b = 5  # ruff: noqa\n"
+        "c = 6  # fmt: off\n",
+        encoding="utf-8",
+    )
+    done = subprocess.run([sys.executable, str(script), str(clean)], capture_output=True, text=True, **NO_WINDOW)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+    dirty = tmp_path / "dirty.py"
+    dirty.write_text("x = 1  # prose comment\n", encoding="utf-8")
+    done_dirty = subprocess.run([sys.executable, str(script), str(dirty)], capture_output=True, text=True, **NO_WINDOW)
+    assert done_dirty.returncode == 1
+    assert "prose comment" in done_dirty.stdout
+
+    missing_args = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, **NO_WINDOW)
+    assert missing_args.returncode == 2

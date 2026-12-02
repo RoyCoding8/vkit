@@ -282,6 +282,13 @@ def _extract_tree(archive_path: Path, destination: Path,
     return root
 
 
+def _require_env_path(env_name: str) -> Path:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        raise ValueError(f"{env_name} must be set to capture portable Verus assets")
+    return Path(raw).resolve(strict=True)
+
+
 def capture(record: dict[str, Any], directory: Path, destination: Path) -> dict[str, Any]:
     """Add exact image and tool assets beneath replay/ so the original receipt stays intact."""
     from vkit.core.evidence import is_link, sha256
@@ -309,7 +316,7 @@ def capture(record: dict[str, Any], directory: Path, destination: Path) -> dict[
         _image_preflight(image_archive, image_id)
         assets: dict[str, Any] = {"image": {"path": "image.tar", "sha256": _hash(image_archive),
                                              "image_id": image_id}}
-        archive_path = Path(os.environ.get("VKIT_VERUS_ARCHIVE", "")).resolve(strict=True)
+        archive_path = _require_env_path("VKIT_VERUS_ARCHIVE")
         if _hash(archive_path) != semantic["verus"]["archive_sha256"]:
             raise ValueError("Verus archive differs from the recorded execution identity")
         archive_name = archive_path.name
@@ -318,7 +325,7 @@ def capture(record: dict[str, Any], directory: Path, destination: Path) -> dict[
             raise ValueError("Verus archive exceeds the portable asset size limit")
         assets["verus_archive"] = {"path": archive_name, "sha256": _hash(base / archive_name)}
         for name, env_name in _TREE_ENV.items():
-            source = Path(os.environ.get(env_name, "")).resolve(strict=True)
+            source = _require_env_path(env_name)
             expected = semantic[name] if name != "verus_root" else semantic["verus"]["files"]
             asset = _tree_archive(source, base / f"{name}.tar", expected)
             asset.update(path=f"{name}.tar", tree=expected)

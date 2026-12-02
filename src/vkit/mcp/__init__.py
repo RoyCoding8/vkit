@@ -14,15 +14,15 @@ from typing import Any, Callable
 from jsonschema import ValidationError, validate
 
 from .. import __version__
+from vkit.console.settings import load_settings
+from vkit.console.workspaces import remember
 from vkit.core import evidence
 from vkit.core import jobs
 from vkit.core import query
 from vkit.core.categories import CATEGORIES, INFRASTRUCTURE_TOOLS
 from vkit.core.manifest import ManifestError
-from vkit.runtime.paths import Project, open_project
 from vkit.core.schemas import VERIFICATION_REQUEST, SchemaValidationError, schema
-from vkit.console.settings import load_settings
-from vkit.console.workspaces import remember
+from vkit.runtime.paths import Project, ProjectError, open_project
 
 MAX_WAIT_SECONDS = query.MAX_WAIT_SECONDS
 INSTRUCTIONS = (
@@ -138,7 +138,7 @@ class Server:
                 return {"error": "unknown or unavailable tool"}, True
             _check(arguments, tool.input_schema)
             return tool.handler(self, arguments), False
-        except (OSError, Refusal, ManifestError, ValueError, SchemaValidationError) as exc:
+        except (OSError, Refusal, ManifestError, ProjectError, sqlite3.Error, ValueError, SchemaValidationError) as exc:
             return {"error": str(exc)}, True
 
 
@@ -301,7 +301,14 @@ def _run_wait(server: Server, args: dict[str, Any]) -> Any:
 
 def _evidence_export(server: Server, args: dict[str, Any]) -> Any:
     ctx = server.context()
-    return evidence.export(ctx.store, args["run_id"], Path(args["output"]),
+    raw_output = Path(args["output"])
+    if evidence.is_link(raw_output):
+        raise Refusal("evidence export output must not be a symlink")
+    resolved_output = raw_output.resolve(strict=False)
+    project_root = ctx.project.root.resolve()
+    if resolved_output == project_root or resolved_output.is_relative_to(project_root):
+        raise Refusal("evidence export output must be outside the project working tree")
+    return evidence.export(ctx.store, args["run_id"], raw_output,
                            include_assets=args.get("include_assets", False))
 
 

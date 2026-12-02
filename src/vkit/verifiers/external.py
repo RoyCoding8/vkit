@@ -11,13 +11,15 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
-from vkit.runtime import proc
 from vkit.core.evidence import is_link
 from vkit.core.inputs import canonical_digest, file_digest
 from vkit.core.outcome import Blocked, BlockedReason, Outcome, Passed
+from vkit.core.store import write_json
+from vkit.runtime import proc
 from .spec import ExternalCheck, PinnedCommand, PinnedFile
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_MAX_OUTPUT_BYTES = 1024 * 1024
 
 
 class ExternalProtocolError(ValueError):
@@ -62,7 +64,7 @@ def execute(
         for artifact in check.evidence_artifacts:
             _safe_relative(artifact, "evidence artifact")
         producer_request = run_dir / "producer-request.json"
-        _write_json(producer_request, _request(check, job, specification, evidence_dir, current_identity))
+        write_json(producer_request, _request(check, job, specification, evidence_dir, current_identity))
         _ensure_identity(check, current_identity)
         started = time.monotonic()
         producer_exit = _run_command(
@@ -167,7 +169,7 @@ def _check_evidence(
     checker_request = run_dir / "checker-request.json"
     receipt_path = run_dir / "checker-receipt.json"
     _unlink_output(receipt_path)
-    _write_json(checker_request, _request(check, job, specification, evidence_dir, current_identity) | {
+    write_json(checker_request, _request(check, job, specification, evidence_dir, current_identity) | {
         "evidence_bundle": {"files": files, "digest": evidence_digest},
     })
     _ensure_identity(check, current_identity)
@@ -225,7 +227,7 @@ def _check_evidence(
         },
         "obligations": receipt["obligations"],
     }
-    _write_json(run_dir / check.artifact_name, metadata)
+    write_json(run_dir / check.artifact_name, metadata)
     return outcome, metadata
 
 
@@ -452,6 +454,7 @@ def _run_command(
         timeout_seconds=timeout_seconds,
         env=env,
         should_cancel=should_cancel,
+        max_output_bytes=_MAX_OUTPUT_BYTES,
     )
 
 
@@ -544,10 +547,6 @@ def _unlink_output(path: Path) -> None:
         path.unlink()
     elif path.exists():
         raise ExternalProtocolError(f"checker receipt output is not a file: {path.name}")
-
-
-def _write_json(path: Path, value: dict[str, Any]) -> None:
-    path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")), encoding="utf-8")
 
 
 def _failure_metadata(

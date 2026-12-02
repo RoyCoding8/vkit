@@ -4,6 +4,12 @@ from copy import deepcopy
 
 import pytest
 
+from tests.change._helpers import (
+    contract_json,
+    domain_json,
+    parse_finite_contract,
+    request_json,
+)
 from vkit.change.certification import (
     ChangeCertificationRequest,
     ComparisonKind,
@@ -18,60 +24,29 @@ from vkit.change.certification import (
 from vkit.core.schemas import SchemaValidationError, validate
 
 
-def domain(**changes):
-    value = {
-        "binding": "ledger::reserve",
-        "inputs": ["x", "y"],
-        "observations": ["zero", "one", "two"],
-        "codec_sha256": "a" * 64,
-        "observation_sha256": "b" * 64,
-        "environment_sha256": "c" * 64,
-    }
-    value.update(changes)
-    return value
+def _finite(outputs, *, admissible=("x",), domain_raw=None):
+    return parse_finite_contract(
+        contract_json(outputs, admissible=admissible, domain_raw=domain_raw)
+    )
 
 
-def contract(outputs, *, admissible=("x",), domain_raw=None):
-    return {
-        "domain": domain_raw or domain(),
-        "admissible_inputs": list(admissible),
-        "allowed_outputs": [
-            {"input": token, "outputs": values} for token, values in outputs.items()
-        ],
-    }
-
-
-def finite(raw):
-    request = {
-        "schema_version": 1,
-        "base_oid": "1" * 40,
-        "candidate_oid": "2" * 40,
-        "intent_sha256": "d" * 64,
-        "claim": {"kind": "finite_contract", "contract": raw},
-    }
-    return ChangeCertificationRequest.from_json(request).claim
-
-
-def intent(value):
+def _intent(value):
     return IntentRevision("requirements.md#reserve", "Reserve within policy.", value, ())
 
 
-def basis_for(intent_value, baseline, assumptions):
-    return DelegationBasis(intent_value.digest, baseline, assumptions)
-
-
-def accepted_case():
-    accepted_intent = intent(finite(contract({"x": ["zero", "one"]})))
-    baseline = finite(contract({"x": ["zero", "one", "two"]}))
-    assumptions = finite(contract({"x": ["zero"]}))
-    claim = finite(contract({"x": ["zero"]}))
-    basis = basis_for(accepted_intent, baseline, assumptions)
+def _accepted_case():
+    accepted_intent = _intent(_finite({"x": ["zero", "one"]}))
+    baseline = _finite({"x": ["zero", "one", "two"]})
+    assumptions = _finite({"x": ["zero"]})
+    claim = _finite({"x": ["zero"]})
+    basis = DelegationBasis(accepted_intent.digest, baseline, assumptions)
     return accepted_intent, basis, claim, NearMiss("x", "two")
 
 
 def test_delegation_accepts_claim_entailed_by_target_assumptions_and_strict_over_baseline():
-    accepted_intent, basis, claim, near_miss = accepted_case()
+    accepted_intent, basis, claim, near_miss = _accepted_case()
 
+    assert intent_entails_claim(accepted_intent.contract, claim).kind is EntailmentKind.NOT_ENTAILED
     result = check_delegation(accepted_intent, basis, claim, near_miss)
 
     assert result.basis is basis
@@ -87,14 +62,16 @@ def test_delegation_accepts_claim_entailed_by_target_assumptions_and_strict_over
 
 
 def test_delegation_accepts_claim_when_intent_alone_already_entails_it():
-    accepted_intent = intent(finite(contract({"x": ["zero"]})))
-    baseline = finite(contract({"x": ["zero", "one"]}))
-    assumptions = finite(contract({"x": ["zero", "one"]}))
-    claim = finite(contract({"x": ["zero"]}))
+    accepted_intent = _intent(_finite({"x": ["zero"]}))
+    baseline = _finite({"x": ["zero", "one"]})
+    assumptions = _finite({"x": ["zero", "one"]})
+    claim = _finite({"x": ["zero"]})
 
     result = check_delegation(
-        accepted_intent, basis_for(accepted_intent, baseline, assumptions),
-        claim, NearMiss("x", "one"),
+        accepted_intent,
+        DelegationBasis(accepted_intent.digest, baseline, assumptions),
+        claim,
+        NearMiss("x", "one"),
     )
 
     assert result.strictness_witness == ("x", "one")
@@ -102,110 +79,68 @@ def test_delegation_accepts_claim_when_intent_alone_already_entails_it():
     assert compare_contracts(baseline, claim).kind is ComparisonKind.STRENGTHENS
 
 
-def test_assumptions_can_narrow_intent_before_entailment_check():
-    accepted_intent, basis, claim, near_miss = accepted_case()
-
-    assert intent_entails_claim(accepted_intent.contract, claim).kind is EntailmentKind.NOT_ENTAILED
-    assert check_delegation(accepted_intent, basis, claim, near_miss).claim == claim
-
-
-def test_delegation_rejects_a_claim_equivalent_to_the_baseline():
-    accepted_intent = intent(finite(contract({"x": ["zero", "one"]})))
-    baseline = finite(contract({"x": ["zero", "one"]}))
-    assumptions = finite(contract({"x": ["zero", "one"]}))
-
-    with pytest.raises(ValueError, match="strictly strengthen"):
-        check_delegation(
-            accepted_intent, basis_for(accepted_intent, baseline, assumptions),
-            baseline, NearMiss("x", "two"),
-        )
+def _case_equivalent_to_baseline():
+    accepted_intent = _intent(_finite({"x": ["zero", "one"]}))
+    baseline = _finite({"x": ["zero", "one"]})
+    return accepted_intent, DelegationBasis(accepted_intent.digest, baseline, baseline), baseline, NearMiss("x", "two")
 
 
-def test_delegation_rejects_claim_not_entailed_by_intent_and_assumptions():
-    accepted_intent, basis, _, near_miss = accepted_case()
-    claim = finite(contract({"x": ["two"]}))
-
-    with pytest.raises(ValueError, match="do not entail claim"):
-        check_delegation(accepted_intent, basis, claim, near_miss)
-
-
-def test_delegation_rejects_a_claim_that_excludes_a_legal_input():
-    accepted_intent = intent(finite(contract(
-        {"x": ["zero"], "y": ["zero"]}, admissible=("x", "y")
-    )))
-    baseline = finite(contract({"x": ["zero"], "y": ["zero", "one"]},
-                               admissible=("x", "y")))
-    assumptions = finite(contract({"x": ["zero"], "y": ["zero"]},
-                                  admissible=("x", "y")))
-    claim = finite(contract({"x": ["zero"]}))
-
-    with pytest.raises(ValueError, match="same legal input set"):
-        check_delegation(
-            accepted_intent, basis_for(accepted_intent, baseline, assumptions),
-            claim, NearMiss("x", "one"),
-        )
+def _case_excludes_legal_input():
+    accepted_intent = _intent(_finite({"x": ["zero"], "y": ["zero"]}, admissible=("x", "y")))
+    baseline = _finite({"x": ["zero"], "y": ["zero", "one"]}, admissible=("x", "y"))
+    assumptions = _finite({"x": ["zero"], "y": ["zero"]}, admissible=("x", "y"))
+    return accepted_intent, DelegationBasis(accepted_intent.digest, baseline, assumptions), _finite({"x": ["zero"]}), NearMiss("x", "one")
 
 
-def test_delegation_rejects_a_different_finite_domain():
-    accepted_intent, basis, _, near_miss = accepted_case()
-    claim = finite(contract({"x": ["zero"]}, domain_raw=domain(codec_sha256="e" * 64)))
-
-    with pytest.raises(ValueError, match="different finite domains"):
-        check_delegation(accepted_intent, basis, claim, near_miss)
-
-
-def test_delegation_rejects_empty_intent_assumption_intersection():
-    accepted_intent = intent(finite(contract({"x": ["zero"]})))
-    baseline = finite(contract({"x": ["zero", "one"]}))
-    assumptions = finite(contract({"x": ["one"]}))
-    claim = finite(contract({"x": ["zero"]}))
-
-    with pytest.raises(ValueError, match="empty output intersection"):
-        check_delegation(
-            accepted_intent, basis_for(accepted_intent, baseline, assumptions),
-            claim, NearMiss("x", "one"),
-        )
+def _case_empty_intersection():
+    accepted_intent = _intent(_finite({"x": ["zero"]}))
+    baseline = _finite({"x": ["zero", "one"]})
+    assumptions = _finite({"x": ["one"]})
+    return accepted_intent, DelegationBasis(accepted_intent.digest, baseline, assumptions), _finite({"x": ["zero"]}), NearMiss("x", "one")
 
 
-def test_delegation_rejects_basis_bound_to_another_intent_digest():
-    accepted_intent, basis, claim, near_miss = accepted_case()
-    wrong_basis = DelegationBasis("e" * 64, basis.baseline, basis.assumptions)
+def _case_near_miss_not_in_baseline():
+    accepted_intent = _intent(_finite({"x": ["zero"]}))
+    baseline = _finite({"x": ["zero", "one"]})
+    assumptions = _finite({"x": ["zero"]})
+    return accepted_intent, DelegationBasis(accepted_intent.digest, baseline, assumptions), _finite({"x": ["zero"]}), NearMiss("x", "two")
 
-    with pytest.raises(ValueError, match="different accepted intent"):
-        check_delegation(accepted_intent, wrong_basis, claim, near_miss)
+
+def _with_override(*, basis_digest=None, claim=None, near_miss=None):
+    accepted_intent, basis, default_claim, default_nm = _accepted_case()
+    if basis_digest is not None:
+        basis = DelegationBasis(basis_digest, basis.baseline, basis.assumptions)
+    return accepted_intent, basis, claim or default_claim, near_miss or default_nm
 
 
-@pytest.mark.parametrize(
-    ("near_miss", "message"),
-    [
-        (NearMiss("y", "two"), "input is not legal"),
-        (NearMiss("x", "unknown"), "outside the observation domain"),
-        (NearMiss("x", "zero"), "allowed by the accepted intent"),
-        (NearMiss("x", "one"), "allowed by the accepted intent"),
-    ],
-)
-def test_delegation_rejects_invalid_near_miss(near_miss, message):
-    accepted_intent, basis, claim, _ = accepted_case()
+_REJECTION_CASES = [
+    pytest.param(_case_equivalent_to_baseline, "strictly strengthen", id="equivalent_to_baseline"),
+    pytest.param(lambda: _with_override(claim=_finite({"x": ["two"]})), "do not entail claim", id="not_entailed"),
+    pytest.param(_case_excludes_legal_input, "same legal input set", id="excludes_legal_input"),
+    pytest.param(
+        lambda: _with_override(claim=_finite({"x": ["zero"]}, domain_raw=domain_json(codec_sha256="e" * 64))),
+        "different finite domains", id="different_domain",
+    ),
+    pytest.param(_case_empty_intersection, "empty output intersection", id="empty_intersection"),
+    pytest.param(lambda: _with_override(basis_digest="e" * 64), "different accepted intent", id="wrong_intent_digest"),
+    pytest.param(lambda: _with_override(near_miss=NearMiss("y", "two")), "input is not legal", id="near_miss_illegal_input"),
+    pytest.param(lambda: _with_override(near_miss=NearMiss("x", "unknown")), "outside the observation domain", id="near_miss_out_of_domain"),
+    pytest.param(lambda: _with_override(near_miss=NearMiss("x", "zero")), "allowed by the accepted intent", id="near_miss_in_intent_zero"),
+    pytest.param(lambda: _with_override(near_miss=NearMiss("x", "one")), "allowed by the accepted intent", id="near_miss_in_intent_one"),
+    pytest.param(_case_near_miss_not_in_baseline, "not allowed by the baseline", id="near_miss_not_in_baseline"),
+]
+
+
+@pytest.mark.parametrize("build_case,message", _REJECTION_CASES)
+def test_delegation_rejections(build_case, message):
+    accepted_intent, basis, claim, near_miss = build_case()
 
     with pytest.raises(ValueError, match=message):
         check_delegation(accepted_intent, basis, claim, near_miss)
 
 
-def test_delegation_rejects_near_miss_output_not_allowed_by_baseline():
-    accepted_intent = intent(finite(contract({"x": ["zero"]})))
-    baseline = finite(contract({"x": ["zero", "one"]}))
-    assumptions = finite(contract({"x": ["zero"]}))
-    claim = finite(contract({"x": ["zero"]}))
-
-    with pytest.raises(ValueError, match="not allowed by the baseline"):
-        check_delegation(
-            accepted_intent, basis_for(accepted_intent, baseline, assumptions),
-            claim, NearMiss("x", "two"),
-        )
-
-
 def test_delegation_basis_schema_round_trip_is_canonical_and_closed():
-    accepted_intent, basis, _, _ = accepted_case()
+    accepted_intent, basis, _, _ = _accepted_case()
     raw = basis.to_json()
 
     parsed = DelegationBasis.from_json(raw)
@@ -220,14 +155,8 @@ def test_delegation_basis_schema_round_trip_is_canonical_and_closed():
 
 
 def test_change_request_optional_delegation_round_trips_without_changing_legacy_identity():
-    accepted_intent, basis, claim, near_miss = accepted_case()
-    raw = {
-        "schema_version": 1,
-        "base_oid": "1" * 40,
-        "candidate_oid": "2" * 40,
-        "intent_sha256": accepted_intent.digest,
-        "claim": {"kind": "finite_contract", "contract": claim.to_json()},
-    }
+    accepted_intent, basis, claim, near_miss = _accepted_case()
+    raw = request_json(claim.to_json(), intent_sha256=accepted_intent.digest)
     legacy = ChangeCertificationRequest.from_json(raw)
     assert legacy.to_json() == raw
 

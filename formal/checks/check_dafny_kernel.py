@@ -1,4 +1,4 @@
-"""Verify Dafny kernel proofs and byte-identical Python codegen."""
+"""Verify Dafny kernel proofs and Python codegen freshness."""
 from __future__ import annotations
 
 import os
@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DAFNY_DIR = ROOT / "formal" / "dafny"
-COMMITTED_GEN = ROOT / "src" / "vkit" / "kernel" / "_dafny_gen" / "vkit_kernel-py"
+BUILT_GEN = ROOT / "src" / "vkit" / "kernel" / "_dafny_gen" / "vkit_kernel-py"
 DAFNY_MODULES = (
     "VKitGate.dfy",
     "VKitBudgets.dfy",
@@ -93,30 +93,31 @@ def main() -> int:
             return 1
 
         fresh = _collect_tree(Path(tmp) / "vkit_kernel-py")
-        committed = _collect_tree(COMMITTED_GEN)
         if not fresh:
             print("FAIL: dafny build produced no Python files", file=sys.stderr)
             return 1
 
-        missing = sorted(set(fresh) - set(committed))
-        extra = sorted(set(committed) - set(fresh))
-        mismatched = sorted(
-            name for name in set(fresh) & set(committed) if fresh[name] != committed[name]
-        )
-        if missing or extra or mismatched:
-            if missing:
-                print(f"FAIL: missing generated files: {missing}", file=sys.stderr)
-            if extra:
-                print(f"FAIL: extra committed files: {extra}", file=sys.stderr)
-            if mismatched:
-                print(f"FAIL: byte mismatch in generated files: {mismatched}", file=sys.stderr)
-            return 1
+        built = _collect_tree(BUILT_GEN)
+        if built:
+            missing = sorted(set(fresh) - set(built))
+            extra = sorted(set(built) - set(fresh))
+            mismatched = sorted(
+                name for name in set(fresh) & set(built) if fresh[name] != built[name]
+            )
+            if missing or extra or mismatched:
+                if missing:
+                    print(f"FAIL: missing generated files: {missing}", file=sys.stderr)
+                if extra:
+                    print(f"FAIL: extra generated files: {extra}", file=sys.stderr)
+                if mismatched:
+                    print(f"FAIL: byte mismatch in generated files: {mismatched}", file=sys.stderr)
+                return 1
+            sync_note = f"{len(fresh)} built files byte-identical"
+        else:
+            sync_note = f"{len(fresh)} files compiled cleanly"
 
     summary = verify.stdout.strip().splitlines()[-1] if verify.stdout.strip() else "verified"
-    print(
-        f"PASS: {summary} ({verify_s:.2f}s), "
-        f"{len(fresh)} generated files byte-identical ({build_s:.2f}s)"
-    )
+    print(f"PASS: {summary} ({verify_s:.2f}s), {sync_note} ({build_s:.2f}s)")
     return 0
 
 

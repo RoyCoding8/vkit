@@ -14,8 +14,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  build-kernel:
+    name: Build verified Dafny kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Install Dafny 4.11 (with bundled Z3)
+        shell: bash
+        run: |
+          DAFNY_DIR="${{ runner.temp }}/dafny"
+          curl -fsSL -o "${{ runner.temp }}/dafny.zip" "https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-22.04.zip"
+          unzip -q "${{ runner.temp }}/dafny.zip" -d "$DAFNY_DIR"
+          rm -f "${{ runner.temp }}/dafny.zip"
+          chmod +x "$DAFNY_DIR/dafny/dafny" "$DAFNY_DIR/dafny/z3/bin/"*
+          echo "$DAFNY_DIR/dafny" >> "$GITHUB_PATH"
+          "$DAFNY_DIR/dafny/dafny" --version
+      - name: Verify and compile Dafny kernel to Python
+        run: python3 scripts/tools/build_kernel.py --verify
+      - name: Upload compiled kernel artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dafny-kernel-gen
+          path: src/vkit/kernel/_dafny_gen
+          if-no-files-found: error
+          retention-days: 1
+
   tests:
     name: Core tests (${{ matrix.os }})
+    needs: [build-kernel]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -23,6 +53,11 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Download compiled Dafny kernel
+        uses: actions/download-artifact@v4
+        with:
+          name: dafny-kernel-gen
+          path: src/vkit/kernel/_dafny_gen
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --python 3.11 --extra test
       - run: uv run pytest -ra
@@ -33,12 +68,18 @@ jobs:
 
   formal:
     name: Dafny, Lean, and TLC evidence
+    needs: [build-kernel]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       VKIT_ALLOW_YES: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Download compiled Dafny kernel
+        uses: actions/download-artifact@v4
+        with:
+          name: dafny-kernel-gen
+          path: src/vkit/kernel/_dafny_gen
       - uses: astral-sh/setup-uv@v6
       - uses: actions/setup-dotnet@v4
         with:

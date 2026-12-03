@@ -71,6 +71,7 @@ def test_paired_execution_runs_native_profiles_and_records_samples(
         input_tokens=("1",),
         repetitions=2,
         max_shrink_trials=0,
+        timeout_seconds=120.0 if language == "rust" else 30.0,
     )
 
     assert result.status == expected_status, result.report["failures"]

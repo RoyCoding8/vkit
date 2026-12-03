@@ -27,3 +27,4 @@ node_modules/
 .worktrees/
 *_TTrace_*.bin
 *_TTrace_*.tla
+src/vkit/kernel/_dafny_gen/

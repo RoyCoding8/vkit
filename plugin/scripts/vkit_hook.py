@@ -118,18 +118,23 @@ def handle(event: str, payload: dict[str, Any], project: str) -> dict[str, Any]:
 
 def _handle(event: str, payload: dict[str, Any], project: str) -> dict[str, Any]:
     from vkit.core import query
+    from vkit.core.trace import emit_trace
 
     if event == "SessionStart":
         _record_base(project, payload)
         status = query.status(query.open_context(project))
+        emit_trace("hook_session_start", session_id=str(payload.get("session_id") or ""))
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": _summary(status)}}
     paths = _changed_paths(project, payload)
     status = query.status(query.open_context(project), paths, session=bool(paths))
     blocking = status["gate"]["verdict"] == "REJECTED" or any(c["state"] in BLOCKING for c in _required(status))
     if status["gate"]["verdict"] == "READY" or payload.get("stop_hook_active") or not blocking:
-        if payload.get("stop_hook_active") and blocking and status["gate"]["verdict"] != "READY":
+        bypass = bool(payload.get("stop_hook_active") and blocking and status["gate"]["verdict"] != "READY")
+        if bypass:
             _record_bypass(project)
+        emit_trace("hook_stop", hook=event, decision="allow", verdict=status["gate"]["verdict"], bypass=bypass)
         return {} if status["gate"]["verdict"] == "READY" else {"systemMessage": _summary(status)}
+    emit_trace("hook_stop", hook=event, decision="block", verdict=status["gate"]["verdict"], bypass=False)
     return {"decision": "block", "reason": _summary(status)}
 
 

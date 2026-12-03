@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from vkit.core.outcome import ScenarioResult
+from vkit.kernel import check_limit, check_regression
 
 
 @dataclass(frozen=True)
@@ -46,11 +47,7 @@ def evaluate(budgets: tuple[Budget, ...], measured: tuple[Measurement, ...],
             continue
         if budget.limit is not None:
             word = "at most" if m.better == "lower" else "at least"
-            ok = (
-                math.isfinite(m.value)
-                and math.isfinite(budget.limit)
-                and not _worse(m, m.value, budget.limit)
-            )
+            ok = check_limit(m.better, m.value, budget.limit)
             results.append(ScenarioResult(f"budget:{budget.name}:limit", ok,
                                           f"{m.value:g} {m.unit}, {word} {budget.limit:g} allowed"))
         if budget.max_regression_pct is not None:
@@ -73,8 +70,7 @@ def evaluate(budgets: tuple[Budget, ...], measured: tuple[Measurement, ...],
                     change = -math.inf if m.better == "lower" else math.inf
             else:
                 change = (m.value - base) / abs(base) * 100
-            regression = change if m.better == "lower" else -change
-            ok = regression <= budget.max_regression_pct
+            ok = check_regression(m.better, m.value, base, budget.max_regression_pct)
             results.append(ScenarioResult(
                 f"budget:{budget.name}:regression", ok,
                 f"{m.value:g} {m.unit} vs baseline {base:g} ({change:+.1f}%), "

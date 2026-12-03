@@ -1,0 +1,120 @@
+"""Verify Dafny kernel proofs and byte-identical Python codegen."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DAFNY_DIR = ROOT / "formal" / "dafny"
+COMMITTED_GEN = ROOT / "src" / "vkit" / "kernel" / "_dafny_gen" / "vkit_kernel-py"
+DAFNY_MODULES = (
+    "VKitGate.dfy",
+    "VKitBudgets.dfy",
+    "VKitAcceptance.dfy",
+    "VKitReceipt.dfy",
+    "VKitChange.dfy",
+    "VKitKernel.dfy",
+)
+
+
+def _find_dafny() -> str | None:
+    env_bin = os.environ.get("VKIT_DAFNY_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    return shutil.which("dafny")
+
+
+def _collect_tree(root: Path) -> dict[str, bytes]:
+    files: dict[str, bytes] = {}
+    if not root.is_dir():
+        return files
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        if "__pycache__" in path.parts or path.suffix == ".pyc":
+            continue
+        files[path.relative_to(root).as_posix()] = path.read_bytes()
+    return files
+
+
+def main() -> int:
+    dafny = _find_dafny()
+    if dafny is None:
+        print("FAIL: dafny binary not found on PATH or VKIT_DAFNY_BIN", file=sys.stderr)
+        return 2
+
+    dfy_paths = [str(DAFNY_DIR / name) for name in DAFNY_MODULES]
+    t0 = time.monotonic()
+    verify = subprocess.run(
+        [dafny, "verify", *dfy_paths],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    verify_s = time.monotonic() - t0
+    if verify.returncode != 0:
+        print(verify.stdout, end="")
+        print(verify.stderr, end="", file=sys.stderr)
+        print(f"FAIL: dafny verify failed ({verify_s:.2f}s)", file=sys.stderr)
+        return 1
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out_prefix = Path(tmp) / "vkit_kernel"
+        t1 = time.monotonic()
+        build = subprocess.run(
+            [
+                dafny,
+                "build",
+                "--target:py",
+                "--no-verify",
+                f"--output:{out_prefix}",
+                str(DAFNY_DIR / "VKitKernel.dfy"),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        build_s = time.monotonic() - t1
+        if build.returncode != 0:
+            print(build.stdout, end="")
+            print(build.stderr, end="", file=sys.stderr)
+            print(f"FAIL: dafny build failed ({build_s:.2f}s)", file=sys.stderr)
+            return 1
+
+        fresh = _collect_tree(Path(tmp) / "vkit_kernel-py")
+        committed = _collect_tree(COMMITTED_GEN)
+        if not fresh:
+            print("FAIL: dafny build produced no Python files", file=sys.stderr)
+            return 1
+
+        missing = sorted(set(fresh) - set(committed))
+        extra = sorted(set(committed) - set(fresh))
+        mismatched = sorted(
+            name for name in set(fresh) & set(committed) if fresh[name] != committed[name]
+        )
+        if missing or extra or mismatched:
+            if missing:
+                print(f"FAIL: missing generated files: {missing}", file=sys.stderr)
+            if extra:
+                print(f"FAIL: extra committed files: {extra}", file=sys.stderr)
+            if mismatched:
+                print(f"FAIL: byte mismatch in generated files: {mismatched}", file=sys.stderr)
+            return 1
+
+    summary = verify.stdout.strip().splitlines()[-1] if verify.stdout.strip() else "verified"
+    print(
+        f"PASS: {summary} ({verify_s:.2f}s), "
+        f"{len(fresh)} generated files byte-identical ({build_s:.2f}s)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

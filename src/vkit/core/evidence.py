@@ -17,6 +17,7 @@ from vkit.core.inputs import file_digest
 from vkit.runtime.paths import ProjectError
 from vkit.core.schemas import SchemaValidationError
 from vkit.core.store import read_json, write_json
+from vkit.kernel import derive_assurance, derive_claim_outcome, verify_receipt_core
 
 _UNSEALED = frozenset({"record.json", "receipt.json", "lock", "cancel", "worker.log", "worker.json"})
 
@@ -409,29 +410,33 @@ def backend_identity(check) -> dict[str, Any]:
 
 
 def assurance(check) -> str:
-    return {"lean": "kernel_proof", "tlc": "finite_model"}.get(
-        check.kind.value, getattr(check, "assurance", "empirical")
+    return derive_assurance(
+        has_check=True,
+        is_shadow=False,
+        kind=check.kind.value,
+        custom_assurance=getattr(check, "assurance", "empirical"),
     )
 
 
 def seal(record: dict[str, Any], directory: Path, check=None) -> None:
     artifacts = {name: sha256(directory / name) for name in sorted(_artifact_names(directory))}
     result = record["outcome"]["result"]
-    claim_outcome = {"PASS": "established", "FAIL": "refuted", "BLOCKED": "unknown"}[
-        result
-    ]
-    if check is not None and check.kind.value == "lean" and result == "FAIL":
-        claim_outcome = "unknown"
     shadow = record["subject"]["kind"] == "change_certification"
-    if shadow:
-        claim_outcome = "unknown"
+    is_lean = check is not None and check.kind.value == "lean"
+    claim_outcome = derive_claim_outcome(result, is_lean=is_lean, is_shadow=shadow)
+    derived_assurance = derive_assurance(
+        has_check=check is not None,
+        is_shadow=shadow,
+        kind=check.kind.value if check is not None else "other",
+        custom_assurance=getattr(check, "assurance", "empirical") if check is not None else "empirical",
+    )
     receipt = {
         "schema_version": 2,
         "job_id": record["job_id"],
         "subject": record["subject"],
         "source": record["source"],
         "inputs": record["inputs"],
-        "assurance": "empirical" if shadow else assurance(check) if check else "trusted_engine",
+        "assurance": derived_assurance,
         "claim_outcome": claim_outcome,
         "outcome": record["outcome"],
         "obligations": record["obligations"],
@@ -577,14 +582,21 @@ def validate_record(record: dict[str, Any], directory: Path) -> bool:
                     return False
         else:
             return False
-        if (
-            receipt["assurance"] != link["assurance"]
-            or receipt["claim_outcome"] != link["claim_outcome"]
-        ):
-            return False
-        if (
-            record["assurance"] != receipt["assurance"]
-            or record["claim_outcome"] != receipt["claim_outcome"]
+        if not verify_receipt_core(
+            receipt_digest_matches=True,
+            artifacts_match=True,
+            subject_matches=True,
+            policy_matches=True,
+            job_id_matches=record["job_id"] == record["key"],
+            authority_matches=True,
+            claim_outcome_consistent=(
+                receipt["claim_outcome"] == link["claim_outcome"]
+                and record["claim_outcome"] == receipt["claim_outcome"]
+            ),
+            assurance_consistent=(
+                receipt["assurance"] == link["assurance"]
+                and record["assurance"] == receipt["assurance"]
+            ),
         ):
             return False
         for item in (

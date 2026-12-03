@@ -22,6 +22,7 @@ from vkit.runtime.paths import Project, open_project
 from vkit.change.requests import GitCommit, PackageVerificationRequest
 from vkit.core.runner import _child_env, execute, prepare, prepare_change, prepare_formal, prepare_retry
 from vkit.core.store import Store, new_run_id, now, read_json, write_json
+from vkit.core.trace import emit_trace
 
 
 def _failed_submission(store: Store, run_id: str, outcome: Blocked) -> None:
@@ -31,6 +32,7 @@ def _failed_submission(store: Store, run_id: str, outcome: Blocked) -> None:
             if record is not None and record["state"] == "queued":
                 record.update(state="done", ended_at=now(), outcome=outcome.to_json())
                 store.save(record)
+                emit_trace("job_failed_submission", run_id=run_id, reason=outcome.reason.value)
     except RuntimeError:
         # A live worker owns publication; a failed competing launcher cannot overwrite it.
         return
@@ -91,7 +93,9 @@ def submit(
     project: Project, manifest: Manifest, check_id: str, *, store: Store | None = None
 ) -> dict[str, Any]:
     store = store or Store.of(project)
-    return _launch(project, store, prepare(project, manifest, check_id, store=store))
+    record = _launch(project, store, prepare(project, manifest, check_id, store=store))
+    emit_trace("job_submit", check_id=check_id, run_id=record["run_id"], state=record["state"])
+    return record
 
 
 def submit_formal(
@@ -115,8 +119,10 @@ def retry(project: Project | None, run_id: str, *, store: Store) -> dict[str, An
     if previous is None or previous["state"] in ("queued", "running"):
         raise ValueError("retry requires a finished or interrupted attempt")
     worker = read_json(store.run_dir(run_id) / "worker.json")
-    return _launch(project, store, prepare_retry(run_id, store=store),
-                   asset_environment=worker.get("assets") if isinstance(worker, dict) else None)
+    record = _launch(project, store, prepare_retry(run_id, store=store),
+                     asset_environment=worker.get("assets") if isinstance(worker, dict) else None)
+    emit_trace("job_retry", from_run_id=run_id, run_id=record["run_id"], state=record["state"])
+    return record
 
 
 def submit_change(

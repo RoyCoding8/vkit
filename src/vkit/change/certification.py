@@ -6,6 +6,13 @@ from typing import Any, Literal
 
 from vkit.core.inputs import canonical_digest
 from vkit.core.schemas import validate
+from vkit.kernel import (
+    assess_difference_status,
+    check_delegation_kernel,
+    classify_difference,
+    compare_contracts_kernel,
+    intent_entails_claim_kernel,
+)
 
 _SCHEMA = "change-certification.v1.json"
 _INTENT_REVISION_SCHEMA = "intent-revision.v1.json"
@@ -434,17 +441,16 @@ def _finite_contract_from_validated_json(raw: dict[str, Any]) -> FiniteContract:
     return FiniteContract(domain, inputs, rows)
 
 
-def _refines(old: FiniteContract, new: FiniteContract) -> RefinementCheck:
-    input_witness = next((token for token in sorted(old.admissible_inputs)
-                          if token not in new.admissible_inputs), None)
-    post_witness = next(
-        ((token, output)
-         for token in sorted(old.admissible_inputs)
-         for output in sorted(new.outputs_for(token) - old.outputs_for(token))),
-        None,
-    )
-    return RefinementCheck(input_witness is None, post_witness is None,
-                           input_witness, post_witness)
+def _outputs_map(contract: FiniteContract) -> dict[str, tuple[str, ...]]:
+    return {row.input: row.outputs for row in contract.rows}
+
+
+def _to_refinement(
+    raw: tuple[bool, bool, str | None, tuple[str, str] | None] | None,
+) -> RefinementCheck | None:
+    if raw is None:
+        return None
+    return RefinementCheck(raw[0], raw[1], raw[2], raw[3])
 
 
 def compare_contracts(old: FiniteContract, new: FiniteContract) -> ContractComparison:
@@ -452,45 +458,54 @@ def compare_contracts(old: FiniteContract, new: FiniteContract) -> ContractCompa
 
     Directional checks remain available for inspection.
     """
-    if old.domain.digest != new.domain.digest:
-        return ContractComparison(ComparisonKind.UNKNOWN, None, None)
-    old_to_new = _refines(old, new)
-    new_to_old = _refines(new, old)
-    if not old.admissible_inputs or not new.admissible_inputs:
-        kind = ComparisonKind.VACUOUS
-    elif old_to_new.holds and new_to_old.holds:
-        kind = ComparisonKind.EQUIVALENT
-    elif old_to_new.holds:
-        kind = ComparisonKind.STRENGTHENS
-    elif new_to_old.holds:
-        kind = ComparisonKind.WEAKENS
-    else:
-        kind = ComparisonKind.INCOMPARABLE
-    return ContractComparison(kind, old_to_new, new_to_old)
+    kind, old_to_new, new_to_old = compare_contracts_kernel(
+        old.domain.digest,
+        old.admissible_inputs,
+        _outputs_map(old),
+        new.domain.digest,
+        new.admissible_inputs,
+        _outputs_map(new),
+    )
+    return ContractComparison(
+        ComparisonKind(kind),
+        _to_refinement(old_to_new),
+        _to_refinement(new_to_old),
+    )
 
 
 def intent_entails_claim(intent: FiniteContract, claim: FiniteContract) -> IntentEntailment:
-    if intent.domain.digest != claim.domain.digest:
-        return IntentEntailment(EntailmentKind.UNKNOWN, None, None, None, None)
-    input_witness = next((token for token in sorted(intent.admissible_inputs)
-                          if token not in claim.admissible_inputs), None)
-    output_witness = next(
-        ((token, output)
-         for token in sorted(intent.admissible_inputs)
-         if token in claim.admissible_inputs
-         for output in sorted(intent.outputs_for(token) - claim.outputs_for(token))),
-        None,
+    kind, inputs_included, outputs_included, input_witness, output_witness = (
+        intent_entails_claim_kernel(
+            intent.domain.digest,
+            intent.admissible_inputs,
+            _outputs_map(intent),
+            claim.domain.digest,
+            claim.admissible_inputs,
+            _outputs_map(claim),
+        )
     )
-    inputs_included = input_witness is None
-    outputs_included = output_witness is None
-    if not intent.admissible_inputs:
-        kind = EntailmentKind.VACUOUS
-    elif inputs_included and outputs_included:
-        kind = EntailmentKind.ENTAILED
-    else:
-        kind = EntailmentKind.NOT_ENTAILED
-    return IntentEntailment(kind, inputs_included, outputs_included,
-                            input_witness, output_witness)
+    return IntentEntailment(
+        EntailmentKind(kind),
+        inputs_included,
+        outputs_included,
+        input_witness,
+        output_witness,
+    )
+
+
+_DELEGATION_MESSAGES = {
+    "different_intent": "delegation basis names a different accepted intent",
+    "different_domains": "delegation contracts use different finite domains",
+    "empty_legal_inputs": "delegation requires a nonempty legal input set",
+    "different_legal_inputs": "delegation contracts must preserve the same legal input set",
+    "not_strict_strengthening": "claim must strictly strengthen the baseline without changing legal inputs",
+    "missing_strictness_witness": "strict strengthening has no output witness",
+    "near_miss_input_illegal": "near-miss input is not legal",
+    "near_miss_output_outside_domain": "near-miss output is outside the observation domain",
+    "near_miss_output_not_in_baseline": "near-miss output is not allowed by the baseline",
+    "near_miss_output_in_intent": "near-miss output is allowed by the accepted intent",
+    "near_miss_output_in_claim": "near-miss output is allowed by the proposed claim",
+}
 
 
 def check_delegation(
@@ -500,63 +515,39 @@ def check_delegation(
     near_miss: NearMiss,
 ) -> DelegationDerivation:
     """Check that target-accepted assumptions authorize a strict claim refinement."""
-    if basis.intent_sha256 != intent.digest:
-        raise ValueError("delegation basis names a different accepted intent")
-
-    baseline = basis.baseline
-    assumptions = basis.assumptions
-    contracts = (intent.contract, baseline, assumptions, claim)
-    if any(contract.domain.digest != intent.contract.domain.digest
-           for contract in contracts[1:]):
-        raise ValueError("delegation contracts use different finite domains")
-
-    legal_inputs = set(intent.contract.admissible_inputs)
-    if not legal_inputs:
-        raise ValueError("delegation requires a nonempty legal input set")
-    if any(set(contract.admissible_inputs) != legal_inputs
-           for contract in contracts[1:]):
-        raise ValueError("delegation contracts must preserve the same legal input set")
-
-    derived_rows = []
-    for token in sorted(legal_inputs):
-        outputs = intent.contract.outputs_for(token) & assumptions.outputs_for(token)
-        if not outputs:
-            raise ValueError(
-                f"intent and assumptions have an empty output intersection for {token!r}"
-            )
-        derived_rows.append(OutputRow(token, tuple(sorted(outputs))))
-    constrained_intent = FiniteContract(
-        intent.contract.domain, tuple(sorted(legal_inputs)), tuple(derived_rows)
+    ok, error_code, detail_input, detail_output = check_delegation_kernel(
+        intent_digest=intent.digest,
+        basis_intent_digest=basis.intent_sha256,
+        intent_domain_digest=intent.contract.domain.digest,
+        intent_inputs=intent.contract.admissible_inputs,
+        intent_outputs=_outputs_map(intent.contract),
+        baseline_domain_digest=basis.baseline.domain.digest,
+        baseline_inputs=basis.baseline.admissible_inputs,
+        baseline_outputs=_outputs_map(basis.baseline),
+        assumptions_domain_digest=basis.assumptions.domain.digest,
+        assumptions_inputs=basis.assumptions.admissible_inputs,
+        assumptions_outputs=_outputs_map(basis.assumptions),
+        claim_domain_digest=claim.domain.digest,
+        claim_inputs=claim.admissible_inputs,
+        claim_outputs=_outputs_map(claim),
+        domain_observations=intent.contract.domain.observations,
+        near_miss_input=near_miss.input,
+        near_miss_output=near_miss.output,
     )
-    entailment = intent_entails_claim(constrained_intent, claim)
-    if entailment.kind is not EntailmentKind.ENTAILED:
-        if entailment.output_witness is not None:
-            token, output = entailment.output_witness
+    if not ok:
+        if error_code == "empty_intersection":
             raise ValueError(
-                f"accepted intent and assumptions do not entail claim: "
-                f"{output!r} remains allowed for {token!r}"
+                f"intent and assumptions have an empty output intersection for {detail_input!r}"
             )
-        raise ValueError("accepted intent and assumptions do not entail claim")
-
-    comparison = compare_contracts(baseline, claim)
-    if comparison.kind is not ComparisonKind.STRENGTHENS:
-        raise ValueError("claim must strictly strengthen the baseline without changing legal inputs")
-    witness = comparison.new_to_old.output_witness if comparison.new_to_old else None
-    if witness is None:
-        raise ValueError("strict strengthening has no output witness")
-
-    if near_miss.input not in legal_inputs:
-        raise ValueError("near-miss input is not legal")
-    if near_miss.output not in intent.contract.domain.observations:
-        raise ValueError("near-miss output is outside the observation domain")
-    if near_miss.output not in baseline.outputs_for(near_miss.input):
-        raise ValueError("near-miss output is not allowed by the baseline")
-    if near_miss.output in intent.contract.outputs_for(near_miss.input):
-        raise ValueError("near-miss output is allowed by the accepted intent")
-    if near_miss.output in claim.outputs_for(near_miss.input):
-        raise ValueError("near-miss output is allowed by the proposed claim")
-
-    return DelegationDerivation(basis, claim, near_miss, witness)
+        if error_code == "not_entailed":
+            if detail_output:
+                raise ValueError(
+                    f"accepted intent and assumptions do not entail claim: "
+                    f"{detail_output!r} remains allowed for {detail_input!r}"
+                )
+            raise ValueError("accepted intent and assumptions do not entail claim")
+        raise ValueError(_DELEGATION_MESSAGES[error_code])
+    return DelegationDerivation(basis, claim, near_miss, (detail_input, detail_output))
 
 
 def assess_differences(
@@ -646,12 +637,9 @@ def assess_differences(
                 findings.append(finding)
 
     coverage_complete = bool(admissible) and not missing
-    if any(finding.kind == "violation" for finding in findings):
-        status: DifferenceStatus = "observed_violation"
-    elif coverage_complete and not any(finding.kind == "unknown" for finding in findings):
-        status = "observed_conformance"
-    else:
-        status = "unknown"
+    status: DifferenceStatus = assess_difference_status(
+        len(admissible), len(missing), [finding.kind for finding in findings]
+    )  # type: ignore[assignment]
     return DifferenceAssessment(status, coverage_complete, tuple(findings), tuple(missing))
 
 
@@ -663,35 +651,44 @@ def _classify_difference(
     guard_requirements: list[tuple[str, frozenset[str]]],
     guard_ids: tuple[str, ...],
 ) -> InputDifference:
-    if candidate_output not in standing_outputs:
+    permitted = (
+        frozenset.intersection(*(outputs for _, outputs in guard_requirements))
+        if guard_requirements
+        else frozenset()
+    )
+    kind: DifferenceKind = classify_difference(
+        base_output,
+        candidate_output,
+        standing_outputs,
+        has_guards=bool(guard_requirements),
+        guard_intersection=permitted,
+    )  # type: ignore[assignment]
+    if kind == "guarded_requirement_met":
         return InputDifference(
-            token, "violation", guard_ids, base_output, candidate_output,
-            "candidate violates standing target intent",
-        )
-
-    if guard_requirements:
-        permitted = frozenset.intersection(*(outputs for _, outputs in guard_requirements))
-        if candidate_output not in permitted:
-            return InputDifference(
-                token, "violation", guard_ids, base_output, candidate_output,
-                "candidate violates an overlapping guard requirement",
-            )
-        return InputDifference(
-            token, "guarded_requirement_met", guard_ids, base_output, candidate_output,
+            token, kind, guard_ids, base_output, candidate_output,
             "candidate meets the intersected guard requirements",
         )
-
-    if base_output == candidate_output:
+    if kind == "preserved":
         return InputDifference(
-            token, "preserved", (), base_output, candidate_output,
+            token, kind, (), base_output, candidate_output,
             "base and candidate observations are equal",
         )
-    if base_output not in standing_outputs:
+    if kind == "standing_intent_repair":
         return InputDifference(
-            token, "standing_intent_repair", (), base_output, candidate_output,
+            token, kind, (), base_output, candidate_output,
             "candidate repairs a base result that violates standing target intent",
         )
+    if candidate_output not in standing_outputs:
+        return InputDifference(
+            token, kind, guard_ids, base_output, candidate_output,
+            "candidate violates standing target intent",
+        )
+    if guard_requirements:
+        return InputDifference(
+            token, kind, guard_ids, base_output, candidate_output,
+            "candidate violates an overlapping guard requirement",
+        )
     return InputDifference(
-        token, "violation", (), base_output, candidate_output,
+        token, kind, (), base_output, candidate_output,
         "unguarded difference is not a standing-intent repair",
     )

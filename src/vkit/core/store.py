@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from vkit.core.inputs import canonical_digest
+from vkit.core.trace import emit_trace
 from vkit.runtime.nowindow import is_windows
 from vkit.runtime.paths import Project
 
@@ -222,6 +223,7 @@ class Store:
 
     def save(self, record: dict[str, Any]) -> None:
         write_json(self.run_dir(record["run_id"]) / "record.json", record)
+        emit_trace("store_save", run_id=record["run_id"], state=record.get("state"), outcome=(record.get("outcome") or {}).get("result"))
 
     def publish(self, record: dict[str, Any]) -> None:
         """Save a finished record and publish its typed evidence and latest pointers."""
@@ -241,6 +243,7 @@ class Store:
             self.root / "evidence" / subject_dir / f"{record['job_id']}.json", pointer
         )
         write_json(self.root / "latest" / subject_dir / "latest.json", pointer)
+        emit_trace("store_publish", run_id=record["run_id"], job_id=record["job_id"], result=record["outcome"]["result"])
 
     def evidence_for(
         self, kind: str, subject_id: str, job_id: str
@@ -309,10 +312,12 @@ class Store:
             _init_lock_file(handle)
             if not _try_lock(handle):
                 raise RuntimeError(f"run {run_id} is already held")
+            emit_trace("lock_acquire", run_id=run_id)
             try:
                 yield
             finally:
                 _unlock(handle)
+                emit_trace("lock_release", run_id=run_id)
 
     def is_alive(self, run_id: str) -> bool:
         path = self.run_dir(run_id) / "lock"
@@ -394,6 +399,7 @@ class Store:
 
     def request_cancel(self, run_id: str) -> None:
         (self.run_dir(run_id) / "cancel").touch()
+        emit_trace("cancel_request", run_id=run_id)
 
     def cancel_requested(self, run_id: str) -> bool:
         return (self.run_dir(run_id) / "cancel").exists()
@@ -483,3 +489,4 @@ class Store:
             write_json(
                 self.root / "approved.json", {"schema_version": 2, "records": records}
             )
+            emit_trace("store_approve", count=len(entries))

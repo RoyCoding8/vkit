@@ -215,7 +215,7 @@
         "tests/cli/test_plugin.py::test_formal_stop_observes_required_policy_and_acceptance[True-True-True]",
         "tests/cli/test_plugin.py::test_formal_stop_observes_required_policy_and_acceptance[False-True-False]",
         "tests/cli/test_plugin.py::test_formal_stop_observes_required_policy_and_acceptance[True-False-True]",
-        "tests/formal/test_lifecycle.py::test_runtime_observations_cover_contention_concurrent_attempts_and_recovery"
+        "tests/formal/test_protocol_trace.py::test_protocol_model_and_stateful_trace_validation"
       ],
       "runner": {
         "executable": "{{python}}",
@@ -244,7 +244,7 @@
         "src",
         "schemas",
         "tests",
-        "formal/checks/check_lifecycle.py",
+        "formal/checks/check_protocol_trace.py",
         "plugin",
         "pyproject.toml"
       ],
@@ -252,7 +252,7 @@
         "paths": [
           "src",
           "tests",
-          "formal/checks/check_lifecycle.py"
+          "formal/checks/check_protocol_trace.py"
         ],
         "digest": null
       },
@@ -285,41 +285,38 @@
     {
       "id": "lifecycle-model",
       "kind": "tlc",
-      "description": "Exhaustively checks attempt identity, cancellation, terminal outcomes, worker loss, recovery, and bounded retry safety.",
+      "description": "Exhaustively checks store, runner, gate, and stop-hook protocol invariants in VKitProtocol.tla.",
       "cwd": ".",
       "timeout_seconds": 120,
       "artifact": "checker-report.json",
       "inputs": [
-        "formal/models/lifecycle/Attempts.tla",
-        "formal/models/lifecycle/Attempts.cfg"
+        "formal/models/VKitProtocol.tla",
+        "formal/models/VKitProtocol.cfg"
       ],
       "subject": {
         "paths": [
-          "formal/models/lifecycle/Attempts.tla",
-          "formal/models/lifecycle/Attempts.cfg"
+          "formal/models/VKitProtocol.tla",
+          "formal/models/VKitProtocol.cfg"
         ],
         "digest": null
       },
       "claim_id": "lifecycle-model",
       "model": {
-        "module": "Attempts",
-        "path": "formal/models/lifecycle/Attempts.tla"
+        "module": "VKitProtocol",
+        "path": "formal/models/VKitProtocol.tla"
       },
-      "config": "formal/models/lifecycle/Attempts.cfg",
+      "config": "formal/models/VKitProtocol.cfg",
       "properties": [
         "TypeOK",
-        "NoFalsePass",
-        "TerminalHasResult",
-        "InterruptedHasNoResult",
-        "IdentityPinned",
-        "PublishedAttemptComplete"
+        "CancelledQueuedNeverStarts",
+        "SourceDriftInvalidatesFreshPass",
+        "CrashLeavesNoOrphanContainer",
+        "GateNeverReadyWithStaleOrUnapproved",
+        "StopBlockedUnlessReadyOrBypass",
+        "BypassAlwaysRecordedInTelemetry"
       ],
       "bounds": {
-        "ExpectedJob": 1,
-        "ExpectedSource": 1,
-        "ForeignJob": 1,
-        "ForeignSource": 1,
-        "InjectFalsePass": 1
+        "Mutant": 1
       },
       "fingerprint": {
         "constants_from_config": true,
@@ -328,8 +325,8 @@
       },
       "toolchain": {
         "tool": "tlc",
-        "version": "2026.11.19.180144",
-        "jar_sha256": "fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713"
+        "version": "2026.12.01.201816",
+        "jar_sha256": "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7"
       },
       "prerequisites": [
         {
@@ -353,6 +350,8 @@
         "sarif",
         "--output-file",
         "{{run_dir}}/ruff.sarif",
+        "--exclude",
+        "src/vkit/kernel/_dafny_gen",
         "src",
         "tests",
         "scripts"

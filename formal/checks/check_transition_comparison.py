@@ -62,12 +62,91 @@ def resolve_source(source_arg: Path | None) -> Path:
 
 
 def decode_tla_tuple(raw: str) -> tuple[Any, int]:
-    scripts = str(ROOT / "formal" / "checks")
-    if scripts not in sys.path:
-        sys.path.insert(0, scripts)
-    from check_difference_decisions import decode_tla_tuple as decode
+    depth = 0
+    quoted = False
+    escaped = False
+    end = None
+    cursor = 0
+    while cursor < len(raw) - 1:
+        char = raw[cursor]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif raw[cursor:cursor + 2] == "<<":
+            depth += 1
+            cursor += 1
+        elif raw[cursor:cursor + 2] == ">>":
+            depth -= 1
+            cursor += 1
+            if depth == 0:
+                end = cursor + 1
+                break
+        cursor += 1
+    if end is None:
+        raise ValueError("unterminated TLC output sequence")
+    raw = raw[:end]
+    token = re.compile(r'\s*(<<|>>|,|TRUE\b|FALSE\b|-?[0-9]+|"(?:\\.|[^"\\])*"|.)', re.DOTALL)
+    tokens = []
+    pos = 0
+    while pos < len(raw):
+        match = token.match(raw, pos)
+        if not match:
+            raise ValueError("invalid TLC tuple token")
+        value = match.group(1)
+        pos = match.end()
+        if value.isspace():
+            continue
+        if value not in {"<<", ">>", ",", "TRUE", "FALSE"} and not (
+            value.startswith('"') or re.fullmatch(r"-?[0-9]+", value)
+        ):
+            if value.strip() == "":
+                continue
+            raise ValueError(f"unsupported TLC tuple token: {value!r}")
+        tokens.append(value)
 
-    return decode(raw)
+    index = 0
+
+    def parse() -> Any:
+        nonlocal index
+        if index >= len(tokens):
+            raise ValueError("truncated TLC tuple")
+        value = tokens[index]
+        index += 1
+        if value == "<<":
+            result = []
+            if index < len(tokens) and tokens[index] == ">>":
+                index += 1
+                return result
+            while True:
+                result.append(parse())
+                if index >= len(tokens):
+                    raise ValueError("unterminated TLC sequence")
+                separator = tokens[index]
+                index += 1
+                if separator == ">>":
+                    return result
+                if separator != ",":
+                    raise ValueError("invalid TLC sequence separator")
+        if value == "TRUE":
+            return True
+        if value == "FALSE":
+            return False
+        if value.startswith('"'):
+            return json.loads(value)
+        if re.fullmatch(r"-?[0-9]+", value):
+            return int(value)
+        raise ValueError("unexpected TLC tuple delimiter")
+
+    parsed = parse()
+    if index != len(tokens) or not isinstance(parsed, list):
+        raise ValueError("extra tokens or non-sequence TLC output")
+    return tuple(parsed), end
 
 
 def terminal_rows(stdout: str) -> list[tuple[Any, ...]]:

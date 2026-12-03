@@ -11,6 +11,7 @@ from vkit.core.inputs import canonical_digest, is_secret
 from vkit.core.manifest import ManifestError, parse_manifest_data
 from vkit.runtime.paths import Project
 from vkit.core.store import Store, now, read_json, write_json
+from vkit.core.trace import emit_trace
 
 MAX_FILE_BYTES = 200_000
 
@@ -92,6 +93,7 @@ def submit(project: Project, store: Store, body: Any) -> Proposal:
     clean = validate(project, body)
     digest = canonical_digest(clean)
     write_json(store.root / "proposals" / f"{digest}.json", {"body": clean, "proposed_at": now(), "state": "pending"})
+    emit_trace("proposal_submit", digest=digest)
     return Proposal(digest, clean)
 
 
@@ -243,9 +245,11 @@ def apply(project: Project, store: Store, proposal: Proposal) -> list[str]:
         path.write_text(json.dumps(features, indent=2) + "\n", encoding="utf-8")
     write_json(store.root / "proposals" / f"{proposal.digest}.json",
                {"body": body, "state": "accepted", "accepted_at": now()})
+    emit_trace("proposal_apply", digest=proposal.digest, checks=[e["id"] for e in body["checks"]])
     return [e["id"] for e in body["checks"]]
 
 
 def reject(store: Store, proposal: Proposal) -> None:
     write_json(store.root / "proposals" / f"{proposal.digest}.json",
                {"body": proposal.body, "state": "rejected", "rejected_at": now()})
+    emit_trace("proposal_reject", digest=proposal.digest)

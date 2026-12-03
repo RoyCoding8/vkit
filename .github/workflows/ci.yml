@@ -26,13 +26,13 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --python 3.11 --extra test
       - run: uv run pytest -ra
-      - run: uvx ruff@0.14.0 check --isolated --select E4,E7,E9,F src tests scripts formal
+      - run: uvx ruff@0.14.0 check --isolated --select E4,E7,E9,F --exclude src/vkit/kernel/_dafny_gen src tests scripts formal
       - run: uv build
       - name: Run the installed wheel CLI
         run: uv run python -c "from pathlib import Path; import subprocess; wheel = next(Path('dist').glob('*.whl')); subprocess.run(['uv', 'run', '--isolated', '--no-project', '--with', str(wheel.resolve()), 'vkit', '--help'], check=True)"
 
   formal:
-    name: Lean and TLC evidence
+    name: Dafny, Lean, and TLC evidence
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -40,6 +40,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Install Dafny 4.11
+        run: |
+          dotnet tool install --global dafny --version 4.11.0
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
       - uses: leanprover/lean-action@v1
         with:
           lake-package-directory: examples/lean-proof
@@ -85,31 +92,17 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
               output.write(f"VKIT_TLA2TOOLS_JAR={jar}\n")
       - run: uv sync --python 3.11 --extra test
+      - run: uv run python formal/checks/run.py --suite all --output "${{ runner.temp }}/vkit-formal-suite"
       - run: uv run python formal/checks/verify_formal.py --backend all --output "${{ runner.temp }}/vkit-formal-evidence"
-      - run: uv run pytest tests/formal/test_logical_trust.py tests/formal/test_tlc_evidence.py -q
-      - run: uv run python formal/checks/check_lifecycle.py
-      - run: uv run python formal/checks/check_authority.py --output "${{ runner.temp }}/vkit-authority-evidence"
-      - run: uv run python formal/checks/check_authority.py --suite differences --output "${{ runner.temp }}/vkit-difference-evidence"
-      - run: uv run python formal/checks/check_authority.py --suite shadow --output "${{ runner.temp }}/vkit-shadow-authority-evidence"
-      - run: uv run python formal/checks/check_delegated_claim_authority.py --output "${{ runner.temp }}/vkit-delegated-claim-evidence"
-      - run: uv run python formal/checks/check_difference_decisions.py --output "${{ runner.temp }}/vkit-difference-decisions"
-      - run: uv run python formal/checks/check_finite_decisions.py --output "${{ runner.temp }}/vkit-finite-decisions/report.json"
-      - run: uv run pytest tests/formal/test_transition_model.py -q --basetemp "${{ runner.temp }}/vkit-transition-evidence"
+      - run: uv run pytest tests/formal/test_logical_trust.py tests/formal/test_tlc_evidence.py tests/formal/test_protocol_trace.py -q
       - name: Retain formal evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: formal-evidence-${{ github.sha }}
           path: |
+            ${{ runner.temp }}/vkit-formal-suite
             ${{ runner.temp }}/vkit-formal-evidence
-            .audit/lifecycle-model
-            ${{ runner.temp }}/vkit-authority-evidence
-            ${{ runner.temp }}/vkit-difference-evidence
-            ${{ runner.temp }}/vkit-shadow-authority-evidence
-            ${{ runner.temp }}/vkit-delegated-claim-evidence
-            ${{ runner.temp }}/vkit-difference-decisions
-            ${{ runner.temp }}/vkit-finite-decisions
-            ${{ runner.temp }}/vkit-transition-evidence
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14

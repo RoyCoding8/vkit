@@ -12,19 +12,12 @@ from vkit.core.inputs import CapturedSource
 from vkit.change.intent import BoundChangeRequest
 from vkit.rust.kani_execution import run_kani_relational
 from vkit.change.paired import _artifact, _artifact_mismatches, _fresh_directory, _json_bytes, _write_artifact
+from vkit.kernel import conclude_change_methods
 from vkit.rust.rust_relational import _prepare_captured_rust_relational
 
 
 def _conclusion(results: list[dict[str, Any]]) -> str:
-    statuses = {item["status"] for item in results}
-    for failure in ("observed_violation", "proof_rejected"):
-        if failure in statuses:
-            return failure
-    if not statuses:
-        return "unsupported"
-    if statuses - {"observed_conformance", "verified"}:
-        return "unknown"
-    return "model_verified" if "verified" in statuses else "observed_conformance"
+    return conclude_change_methods([item["status"] for item in results])
 
 
 def run_change_methods(

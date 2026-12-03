@@ -13,11 +13,15 @@ import tokenize
 from pathlib import Path
 
 _EXEMPT_PREFIXES = ("noqa", "type:", "pragma:", "ruff:", "fmt:")
+_SKIPPED_DIRS = frozenset({"_dafny_gen"})
 
 
 def findings(root: Path) -> list[dict]:
     results = []
-    paths = [root] if root.is_file() else sorted(root.rglob("*.py"))
+    paths = [root] if root.is_file() else sorted(
+        path for path in root.rglob("*.py")
+        if not (_SKIPPED_DIRS & set(path.parts))
+    )
     for path in paths:
         source = path.read_text(encoding="utf-8")
         try:

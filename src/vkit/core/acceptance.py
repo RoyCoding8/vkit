@@ -6,6 +6,8 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
+from vkit.kernel import def_change_kernel, run_exit_code_kernel, verdict_exit_code_kernel
+
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_INVALID = 2
@@ -29,15 +31,12 @@ _LIST_FIELDS = ("required_scenarios", "required_tests", "scenarios", "inputs")
 def run_exit_code(record: Mapping[str, Any], *, unfinished: int = EXIT_OK) -> int:
     outcome = record.get("outcome") or {}
     result = outcome.get("result")
-    if result is not None:
-        return _RESULT_EXIT.get(result, EXIT_BLOCKED)
-    if record.get("state") in ("interrupted", "done"):
-        return EXIT_BLOCKED
-    return unfinished
+    state = record.get("state")
+    return run_exit_code_kernel(result, state, unfinished)
 
 
 def verdict_exit_code(verdict: str) -> int:
-    return _VERDICT_EXIT.get(verdict, EXIT_BLOCKED)
+    return verdict_exit_code_kernel(verdict)
 
 
 def _command_has_agent_marker(command: str) -> bool:
@@ -54,32 +53,22 @@ def _command_has_agent_marker(command: str) -> bool:
 
 def _def_change(old: Any, new: Any) -> tuple[str, list[str]]:
     if not isinstance(old, dict):
-        return "incomparable", ["prior accepted definition not recorded"]
+        return def_change_kernel(False, ()), ["prior accepted definition not recorded"]
     changes = [(key, old.get(key), new.get(key)) for key in sorted(set(old) | set(new))
                if old.get(key) != new.get(key)]
     if not changes:
-        return "unchanged", []
-    stronger = weaker = False
+        return def_change_kernel(True, ()), []
     lines = []
+    field_diffs = []
     for key, was, current in changes:
         lines.append(f"{key}: {was!r} -> {current!r}")
         if key in _LIST_FIELDS:
-            was, current = was or [], current or []
-            if not set(was) <= set(current):
-                weaker = True
-            if not set(current) <= set(was):
-                stronger = True
+            field_diffs.append(("list", was or [], current or []))
         elif key == "timeout_seconds":
-            if was is None or current is None:
-                stronger = weaker = True
-            else:
-                stronger = stronger or current < was
-                weaker = weaker or current > was
+            field_diffs.append(("timeout", was, current))
         else:
-            stronger = weaker = True
-    label = ("strengthening" if stronger and not weaker else
-             "weakening" if weaker and not stronger else "incomparable")
-    return label, lines
+            field_diffs.append(("opaque", was, current))
+    return def_change_kernel(True, field_diffs), lines
 
 
 def _demonstrated_label(label: str, demo: dict[str, int] | None) -> str:

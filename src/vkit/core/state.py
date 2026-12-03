@@ -18,6 +18,7 @@ from vkit.core.manifest import Manifest
 from vkit.runtime.paths import ProjectError
 from vkit.change.requests import PackageVerificationRequest, WorkingTree
 from vkit.core.store import Store
+from vkit.kernel import decide_gate
 from vkit.verifiers.spec import CheckKind, CheckSpec
 
 
@@ -492,47 +493,43 @@ def gate(
     ghosts = []
     weak = sorted(cid for cid, out in (comparisons or {}).items() if out["outcome"] == "weakened_check")
     incomp = sorted(cid for cid, out in (comparisons or {}).items() if out["outcome"] == "incomparable")
-    if weak:
-        verdict, reason = Verdict.REJECTED, "weakened_check: " + ", ".join(weak) + " passes a retained legitimate FAIL"
-    elif incomp:
-        verdict, reason = Verdict.BLOCKED, "incomparable: " + ", ".join(incomp) + " cannot be compared; re-accept the reference"
-    else:
-        if obligations is not None:
-            registered = {s.check.id for s in states}
-            removed = set(obligations.get("checks", ())) - registered
-            removed |= {rid for rid in obligations.get("formal_required", ())
-                        if not any(s.component.id == rid and s.required for s in formal)}
-            removed |= set(obligations.get("dropped", ())) - registered
-            ghosts = [{"id": rid, "state": "obligation_removed", "run_id": None} for rid in sorted(removed)]
-        if not states and not required and not ghosts:
-            verdict, reason = Verdict.BLOCKED, "no checks are registered"
-        elif obligations is None and (states or required):
-            verdict, reason = Verdict.REJECTED, "obligation_inventory: no accepted inventory binds this manifest"
-        elif ghosts:
-            verdict, reason = Verdict.REJECTED, ("obligation_removed: " + ", ".join(g["id"] for g in ghosts)
-                                                 + " were accepted but are no longer registered or required")
-        elif any(
-            state.freshness is Freshness.FRESH_FAIL
-            for state in (*states, *required)
-        ):
-            verdict, reason = Verdict.REJECTED, "fresh_fail: a required check failed against the current inputs"
-        elif any(state.freshness is Freshness.NOT_APPROVED for state in (*states, *required)):
-            verdict, reason = Verdict.REJECTED, "not_approved: a required check definition is not accepted"
-        elif all(state.freshness is Freshness.FRESH_PASS for state in states) and all(
-            state.freshness is Freshness.FRESH_PASS for state in required
-        ):
-            gaps = list(uncovered)
-            if gaps:
-                verdict, reason = Verdict.READY_SCOPED, (f"uncovered_change: ready, but {len(gaps)} requested paths are outside "
-                                                         f"every check's inputs: {', '.join(gaps)}")
-            else:
-                verdict, reason = Verdict.READY, "every required check passed against the current inputs"
-        else:
-            gap = "some required checks have no passing evidence for the current inputs"
-            stuck = {s.freshness for s in (*states, *required)}
-            reasons = {Freshness.FRESH_BLOCKED: f"fresh_blocked: {gap}", Freshness.BLOCKED: f"blocked: {gap}",
-                       Freshness.STALE: f"stale: {gap}", Freshness.MISSING: f"missing: {gap}"}
-            verdict, reason = Verdict.BLOCKED, next(reasons[fresh] for fresh in reasons if fresh in stuck)
+    if not weak and not incomp and obligations is not None:
+        registered = {s.check.id for s in states}
+        removed = set(obligations.get("checks", ())) - registered
+        removed |= {rid for rid in obligations.get("formal_required", ())
+                    if not any(s.component.id == rid and s.required for s in formal)}
+        removed |= set(obligations.get("dropped", ())) - registered
+        ghosts = [{"id": rid, "state": "obligation_removed", "run_id": None} for rid in sorted(removed)]
+    gaps = list(uncovered)
+    verdict_name, reason_tag = decide_gate(
+        [s.freshness.value for s in states],
+        [s.freshness.value for s in required],
+        has_inventory=obligations is not None,
+        has_ghosts=bool(ghosts),
+        has_weakened=bool(weak),
+        has_incomparable=bool(incomp),
+        has_uncovered=bool(gaps),
+    )
+    verdict = Verdict(verdict_name)
+    gap = "some required checks have no passing evidence for the current inputs"
+    reason_map = {
+        "weakened_check": "weakened_check: " + ", ".join(weak) + " passes a retained legitimate FAIL",
+        "incomparable": "incomparable: " + ", ".join(incomp) + " cannot be compared; re-accept the reference",
+        "no_checks": "no checks are registered",
+        "obligation_inventory": "obligation_inventory: no accepted inventory binds this manifest",
+        "obligation_removed": ("obligation_removed: " + ", ".join(g["id"] for g in ghosts)
+                               + " were accepted but are no longer registered or required"),
+        "fresh_fail": "fresh_fail: a required check failed against the current inputs",
+        "not_approved": "not_approved: a required check definition is not accepted",
+        "uncovered_change": (f"uncovered_change: ready, but {len(gaps)} requested paths are outside "
+                             f"every check's inputs: {', '.join(gaps)}"),
+        "ready": "every required check passed against the current inputs",
+        "fresh_blocked": f"fresh_blocked: {gap}",
+        "blocked": f"blocked: {gap}",
+        "stale": f"stale: {gap}",
+        "missing": f"missing: {gap}",
+    }
+    reason = reason_map[reason_tag]
     fields = {s.freshness.value for s in (*states, *required) if s.freshness is not Freshness.FRESH_PASS}
     fields.add(reason.split(":")[0])
     doubts = sorted((d for d in DOUBTS if d.field in fields), key=lambda d: _EFFECT_ORDER.index(d.effect))

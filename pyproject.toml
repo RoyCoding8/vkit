@@ -30,8 +30,12 @@ rust = ["tree-sitter==0.26.0", "tree-sitter-rust==0.24.2"]
 [project.scripts]
 vkit = "vkit.cli:main"
 
+[tool.hatch.build.targets.sdist]
+artifacts = ["src/vkit/kernel/_dafny_gen/**"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/vkit"]
+artifacts = ["src/vkit/kernel/_dafny_gen/**"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "schemas" = "vkit/_schemas"

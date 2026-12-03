@@ -102,7 +102,8 @@ def test_paired_source_matches_skips_posix_mode_on_nt(tmp_path: Path, monkeypatc
     f.write_bytes(b"echo hi\n")
     f.chmod(0o644)
     src = _captured("1" * 40, [_file("script.sh", b"echo hi\n", mode="100755")])
-    assert not paired._source_matches(src, tmp_path)
+    if os.name != "nt":
+        assert not paired._source_matches(src, tmp_path)
     monkeypatch.setattr(paired.os, "name", "nt")
     assert paired._source_matches(src, tmp_path)
 

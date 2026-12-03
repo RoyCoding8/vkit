@@ -59,8 +59,10 @@ def main() -> int:
     )
     verify_s = time.monotonic() - t0
     if verify.returncode != 0:
-        print(verify.stdout, end="")
-        print(verify.stderr, end="", file=sys.stderr)
+        if verify.stdout:
+            print(verify.stdout, end="", file=sys.stderr)
+        if verify.stderr:
+            print(verify.stderr, end="", file=sys.stderr)
         print(f"FAIL: dafny verify failed ({verify_s:.2f}s)", file=sys.stderr)
         return 1
 
@@ -83,8 +85,10 @@ def main() -> int:
         )
         build_s = time.monotonic() - t1
         if build.returncode != 0:
-            print(build.stdout, end="")
-            print(build.stderr, end="", file=sys.stderr)
+            if build.stdout:
+                print(build.stdout, end="", file=sys.stderr)
+            if build.stderr:
+                print(build.stderr, end="", file=sys.stderr)
             print(f"FAIL: dafny build failed ({build_s:.2f}s)", file=sys.stderr)
             return 1
 

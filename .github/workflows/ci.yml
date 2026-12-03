@@ -43,10 +43,16 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
-      - name: Install Dafny 4.11
+      - name: Install Dafny 4.11 (with bundled Z3)
+        shell: bash
         run: |
-          dotnet tool install --global dafny --version 4.11.0
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+          DAFNY_DIR="${{ runner.temp }}/dafny"
+          curl -fsSL -o "${{ runner.temp }}/dafny.zip" "https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-22.04.zip"
+          unzip -q "${{ runner.temp }}/dafny.zip" -d "$DAFNY_DIR"
+          rm -f "${{ runner.temp }}/dafny.zip"
+          chmod +x "$DAFNY_DIR/dafny/dafny" "$DAFNY_DIR/dafny/z3/bin/"*
+          echo "$DAFNY_DIR/dafny" >> "$GITHUB_PATH"
+          "$DAFNY_DIR/dafny/dafny" --version
       - uses: leanprover/lean-action@v1
         with:
           lake-package-directory: examples/lean-proof

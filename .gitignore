@@ -25,3 +25,5 @@ node_modules/
 /.audit/
 /TASKS.md
 .worktrees/
+*_TTrace_*.bin
+*_TTrace_*.tla
